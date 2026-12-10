@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HomiQ Aquarium Tracker</title>
+<body style="margin:0;background:#111;color:#eee;font:16px system-ui">
+  <main style="max-width:1000px;margin:0 auto;padding:16px">
+    <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:12px">
+      <label style="display:flex;align-items:center;gap:8px;font-size:18px">
+        <input id="segmentation" type="checkbox" style="width:20px;height:20px">
+        Tracking
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:14px">
+        Waterline
+        <input id="waterline" type="range" min="0" max="700" step="5" value="460">
+        <span id="waterline-val">460</span>px
+      </label>
+      <span id="status">Connecting…</span>
+    </div>
+    <img src="/stream.mjpg" alt="Camera stream" style="display:block;width:100%;background:#000">
+    <p id="counts" style="min-height:1.5em"></p>
+  </main>
+  <script>
+    const checkbox = document.getElementById('segmentation');
+    const waterline = document.getElementById('waterline');
+    const waterlineVal = document.getElementById('waterline-val');
+    const status = document.getElementById('status');
+    const counts = document.getElementById('counts');
+    let draggingWaterline = false;
+
+    checkbox.addEventListener('change', async () => {
+      await fetch('/api/segmentation', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: checkbox.checked})
+      });
+    });
+
+    waterline.addEventListener('pointerdown', () => { draggingWaterline = true; });
+    waterline.addEventListener('pointerup', () => { draggingWaterline = false; });
+    waterline.addEventListener('pointercancel', () => { draggingWaterline = false; });
+    waterline.addEventListener('input', () => { waterlineVal.textContent = waterline.value; });
+    waterline.addEventListener('change', async () => {
+      draggingWaterline = false;
+      waterlineVal.textContent = waterline.value;
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({waterline_y: Number(waterline.value)})
+      });
+    });
+
+    async function refresh() {
+      try {
+        const data = await (await fetch('/api/status')).json();
+        checkbox.checked = data.enabled;
+        if (!draggingWaterline && typeof data.waterline_y === 'number') {
+          waterline.value = data.waterline_y;
+          waterlineVal.textContent = data.waterline_y;
+        }
+        if (data.error) {
+          status.textContent = data.error;
+        } else if (!data.enabled) {
+          status.textContent = 'Live camera · tracking off';
+        } else if (data.warmup) {
+          status.textContent = 'OpenCV tracker · warming up background…';
+        } else if (data.inference_ms !== null) {
+          status.textContent = `OpenCV tracker · ${data.inference_ms} ms (${data.inference_fps} max fps)`;
+        } else {
+          status.textContent = 'OpenCV tracker · waiting for frame…';
+        }
+        const entries = Object.entries(data.counts || {});
+        counts.textContent = entries.length
+          ? entries.map(([name, count]) => `${name}: ${count}`).join(' · ')
+          : '';
+      } catch {
+        status.textContent = 'Status unavailable';
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>
