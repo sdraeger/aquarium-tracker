@@ -1,6 +1,10 @@
 from collections import deque
 from contextlib import asynccontextmanager
+import csv
 from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -9,10 +13,10 @@ import time
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 import cv2
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from scipy.optimize import linear_sum_assignment
 
 BASE = Path(__file__).resolve().parent
@@ -21,21 +25,28 @@ RTSP_SUB_URL = os.getenv("CAMERA_RTSP_SUB_URL", "").strip() or RTSP_URL
 FRAME_SIZE = (1280, 720)
 COLORS = {"shrimp": (0, 0, 255), "fish": (255, 160, 0)}
 
-DEFAULT_WATERLINE_Y = int(os.getenv("WATERLINE_Y", "460"))
 TRACKING_ENABLED = os.getenv("TRACKING_ENABLED", "1") != "0"
 ROTATE_180 = os.getenv("ROTATE_180", "1") != "0"
-WARMUP_FRAMES = 10
+POSE_LOG_PATH = os.getenv("POSE_LOG_PATH", "").strip()
+CAMERA_FOCAL_PX = float(os.getenv("CAMERA_FOCAL_PX", "900"))
+SHRIMP_LENGTH_MM = float(os.getenv("SHRIMP_LENGTH_MM", "20"))
+FISH_LENGTH_MM = float(os.getenv("FISH_LENGTH_MM", "50"))
+SHRIMP_ASPECT_RATIO = float(os.getenv("SHRIMP_ASPECT_RATIO", "3.2"))
+RECORDINGS_DIR = BASE / "recordings"
+
+WARMUP_FRAMES = 20
 BG_ALPHA = 0.005
 BG_DIFF_THRESH = 22
 KEYFRAME_DIFF_THRESH = 10
 KEYFRAME_FRAC = 0.04
 KEYFRAME_PROTECT_DIFF = 34
-FLICKER_ALPHA = 0.02
-FLICKER_MAX = 0.25
+FLICKER_ALPHA = 0.025
+FLICKER_MAX = 0.20
+FLICKER_BLOB_MAX = 0.14
 HIGH_ISO_NOISE = 2.2
-HIGH_ISO_CHROMA_STD = 3.2
+HIGH_ISO_CHROMA_P90 = 7.0
 
-SHRIMP_MIN_AREA = 12
+SHRIMP_MIN_AREA = 60
 SHRIMP_MAX_AREA = 3500
 SHRIMP_MERGE_GAP = 18.0
 SHRIMP_MERGE_MAX_DIM = 75.0
@@ -49,8 +60,8 @@ CHROMA_MIN_HITS = 3
 CHROMA_MIN_HITS_NOISY = 5
 CHROMA_MAX_MISSES = 18
 MOTION_MIN_HITS = 4
-MOTION_MIN_DISP = 20.0
-MOTION_MIN_STRAIGHTNESS = 0.30
+MOTION_MIN_DISP = 22.0
+MOTION_MIN_STRAIGHTNESS = 0.35
 MOTION_MAX_MISSES = 15
 MAX_MATCH_DIST_CHROMA = 42.0
 MAX_MATCH_DIST_MOTION = 42.0
@@ -60,16 +71,141 @@ YELLOW_LABEL_FRAC = 0.20
 FISH_MIN_AREA = float(os.getenv("FISH_MIN_AREA", "850"))
 TRAIL_LENGTH = 30
 
+POSE_CSV_FIELDS = (
+    "ts",
+    "frame_seq",
+    "id",
+    "label",
+    "cx",
+    "cy",
+    "x_mm",
+    "y_mm",
+    "z_mm",
+    "vx_mm_s",
+    "vy_mm_s",
+    "vz_mm_s",
+    "speed_px",
+    "yaw_deg",
+    "pitch_deg",
+    "yaw_rate_dps",
+    "slip_deg",
+    "length_px",
+    "width_px",
+    "bend",
+    "score",
+)
+
 K_OPEN = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 K_SHRIMP_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 K_PLECO_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 K_MOT_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+K_DUCK_DILATE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+K_FLICKER_DILATE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+
+
+class TrajectoryLogger:
+    def __init__(self):
+        self._fh = None
+        self._writer = None
+        self._mode = None
+        self.path = None
+        self.rows = 0
+
+    def start(self, path_str=None, allow_outside=False):
+        self.stop()
+        if path_str:
+            if allow_outside:
+                target = Path(path_str).expanduser()
+                if not target.is_absolute():
+                    target = BASE / target
+            else:
+                # Restrict HTTP-provided log paths to RECORDINGS_DIR since the service may run on LAN.
+                rel = Path(path_str)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError("Recording path must be a relative path inside recordings/")
+                target = (RECORDINGS_DIR / rel).resolve()
+                if RECORDINGS_DIR.resolve() not in target.parents:
+                    raise ValueError("Recording path must stay inside recordings/")
+        else:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            target = RECORDINGS_DIR / f"tracks-{stamp}.csv"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        is_csv = target.suffix.lower() == ".csv"
+        new_file = not target.exists() or target.stat().st_size == 0
+        self._fh = target.open("a", newline="")
+        self._mode = "csv" if is_csv else "jsonl"
+        if is_csv:
+            self._writer = csv.DictWriter(self._fh, fieldnames=POSE_CSV_FIELDS)
+            if new_file:
+                self._writer.writeheader()
+        else:
+            self._writer = None
+        self.path = str(target)
+        self.rows = 0
+        return self.path
+
+    def write(self, ts, frame_seq, detections):
+        if self._fh is None or not detections:
+            return
+        for det in detections:
+            pose = det["pose"]
+            box = det["box"]
+            row = {
+                "ts": round(ts, 4),
+                "frame_seq": frame_seq,
+                "id": det["id"],
+                "label": det["label"],
+                "cx": round(float((box[0] + box[2]) * 0.5), 2),
+                "cy": round(float((box[1] + box[3]) * 0.5), 2),
+                "x_mm": pose["x_mm"],
+                "y_mm": pose["y_mm"],
+                "z_mm": pose["z_mm"],
+                "vx_mm_s": pose["vx_mm_s"],
+                "vy_mm_s": pose["vy_mm_s"],
+                "vz_mm_s": pose["vz_mm_s"],
+                "speed_px": det["speed"],
+                "yaw_deg": pose["yaw_deg"],
+                "pitch_deg": pose["pitch_deg"],
+                "yaw_rate_dps": pose["yaw_rate_dps"],
+                "slip_deg": pose["slip_deg"],
+                "length_px": pose["length_px"],
+                "width_px": pose["width_px"],
+                "bend": pose["bend"],
+                "score": round(det["score"], 3),
+            }
+            if self._mode == "csv":
+                self._writer.writerow(row)
+            else:
+                self._fh.write(json.dumps(row) + "\n")
+            self.rows += 1
+        if self.rows % 20 == 0:
+            self._fh.flush()
+
+    def stop(self):
+        if self._fh is not None:
+            self._fh.flush()
+            self._fh.close()
+        self._fh = None
+        self._writer = None
+        self._mode = None
+        self.path = None
+
+
+pose_logger = TrajectoryLogger()
+log_lock = threading.Lock()
 
 
 @asynccontextmanager
 async def lifespan(_app):
+    if POSE_LOG_PATH:
+        with log_lock:
+            pose_logger.start(POSE_LOG_PATH, allow_outside=True)
     start_workers()
-    yield
+    try:
+        yield
+    finally:
+        with log_lock:
+            pose_logger.stop()
 
 
 app = FastAPI(title="HomiQ Aquarium Tracker", lifespan=lifespan)
@@ -80,7 +216,6 @@ state = {
     "frame_seq": 0,
     "detections": [],
     "enabled": TRACKING_ENABLED,
-    "waterline_y": DEFAULT_WATERLINE_Y,
     "warmup": True,
     "error": None,
     "inference_ms": None,
@@ -93,8 +228,9 @@ class SegmentationUpdate(BaseModel):
     enabled: bool
 
 
-class ConfigUpdate(BaseModel):
-    waterline_y: int = Field(ge=0, le=FRAME_SIZE[1] - 20)
+class RecordingUpdate(BaseModel):
+    enabled: bool
+    path: str | None = None
 
 
 @dataclass
@@ -120,6 +256,25 @@ class Track:
     yellow_ema: float = 0.0
     confirmed: bool = False
     trail: deque = field(default_factory=lambda: deque(maxlen=TRAIL_LENGTH))
+    length_ema: float = 0.0
+    width_ema: float = 0.0
+    r_ref: float = SHRIMP_ASPECT_RATIO
+    bend_ema: float = 0.0
+    ux: float = 1.0
+    uy: float = 0.0
+    has_heading: bool = False
+    yaw_rad: float = 0.0
+    yaw_rate_dps: float = 0.0
+    pitch_rad: float = 0.0
+    pitch_sign: float = 1.0
+    slip_deg: float = 0.0
+    x_mm: float = 0.0
+    y_mm: float = 0.0
+    z_mm: float = 0.0
+    vx_mm_s: float = 0.0
+    vy_mm_s: float = 0.0
+    vz_mm_s: float = 0.0
+    has_3d: bool = False
 
     @property
     def label(self) -> str:
@@ -159,7 +314,175 @@ def max_channel_diff(a, b):
     return cv2.max(cv2.max(c0, c1), c2)
 
 
-def merge_nearby_shrimp(dets):
+def local_blur(channel, scale, sigma):
+    h, w = channel.shape
+    small = cv2.resize(
+        channel,
+        (max(1, w // scale), max(1, h // scale)),
+        interpolation=cv2.INTER_AREA,
+    )
+    blurred = cv2.GaussianBlur(small, (0, 0), sigma)
+    return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def wrap_angle(rad):
+    return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def silhouette_pca(mask_bool, fallback_w, fallback_h):
+    ys, xs = np.nonzero(mask_bool)
+    if len(xs) < 6:
+        length_px = float(max(fallback_w, fallback_h, 4.0))
+        width_px = float(max(min(fallback_w, fallback_h), 2.0))
+        ux, uy = (1.0, 0.0) if fallback_w >= fallback_h else (0.0, 1.0)
+        return length_px, width_px, ux, uy, 0.0, 0.0
+
+    pts = np.column_stack((xs, ys)).astype(np.float32)
+    centered = pts - pts.mean(axis=0)
+    cov = (centered.T @ centered) / len(pts)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    l_major = float(max(eigvals[1], 0.25))
+    l_minor = float(max(eigvals[0], 0.25))
+    # Uniform ellipse axes relate to covariance eigenvalues via L = 4 * sqrt(lambda).
+    length_px = 4.0 * math.sqrt(l_major)
+    width_px = 4.0 * math.sqrt(l_minor)
+    u_major = eigvecs[:, 1]
+    u_minor = eigvecs[:, 0]
+    proj_maj = centered @ u_major
+    proj_min = centered @ u_minor
+    skew = float(np.mean((proj_maj / math.sqrt(l_major)) ** 3))
+    max_maj = float(np.max(np.abs(proj_maj)))
+    bend = 0.0
+    if max_maj > 1.0:
+        end_mask = np.abs(proj_maj) > 0.6 * max_maj
+        mid_mask = np.abs(proj_maj) < 0.35 * max_maj
+        if end_mask.any() and mid_mask.any():
+            bend = float(
+                (proj_min[mid_mask].mean() - proj_min[end_mask].mean())
+                / max(length_px, 1.0)
+            )
+    return length_px, width_px, float(u_major[0]), float(u_major[1]), skew, bend
+
+
+def update_track_pose(track, det, dt, frame_w, frame_h):
+    length_px, width_px, ux, uy, skew, bend = det["shape"]
+    if track.length_ema <= 0.0:
+        track.length_ema = length_px
+        track.width_ema = width_px
+        track.bend_ema = bend
+    else:
+        track.length_ema = 0.6 * track.length_ema + 0.4 * length_px
+        track.width_ema = 0.6 * track.width_ema + 0.4 * width_px
+        track.bend_ema = 0.65 * track.bend_ema + 0.35 * bend
+
+    # Resolve PCA 180-degree axis ambiguity using velocity (preserving heading on fast backward tail-flips),
+    # then temporal continuity, then mass skewness toward the bulkier cephalothorax.
+    speed_px = math.hypot(track.vx, track.vy)
+    if speed_px >= 1.5:
+        v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
+        v_align = abs(ux * v_hx + uy * v_hy)
+        if track.has_heading and (track.ux * v_hx + track.uy * v_hy) < -0.7 and speed_px >= 8.0:
+            if ux * track.ux + uy * track.uy < 0.0:
+                ux, uy = -ux, -uy
+        elif v_align >= 0.45:
+            if ux * v_hx + uy * v_hy < 0.0:
+                ux, uy = -ux, -uy
+        elif track.has_heading and (ux * track.ux + uy * track.uy < 0.0):
+            ux, uy = -ux, -uy
+    elif track.has_heading:
+        if ux * track.ux + uy * track.uy < 0.0:
+            ux, uy = -ux, -uy
+    elif skew > 0.0:
+        ux, uy = -ux, -uy
+
+    prev_yaw = track.yaw_rad
+    if not track.has_heading:
+        track.ux, track.uy = ux, uy
+        track.has_heading = True
+    else:
+        sx = 0.55 * track.ux + 0.45 * ux
+        sy = 0.55 * track.uy + 0.45 * uy
+        norm = math.hypot(sx, sy)
+        if norm > 1e-4:
+            track.ux, track.uy = sx / norm, sy / norm
+        else:
+            track.ux, track.uy = ux, uy
+    track.yaw_rad = math.atan2(track.uy, track.ux)
+    if track.hits > 1 and dt > 1e-3:
+        dyaw_dps = math.degrees(wrap_angle(track.yaw_rad - prev_yaw)) / dt
+        track.yaw_rate_dps = 0.65 * track.yaw_rate_dps + 0.35 * dyaw_dps
+
+    # Foreshortening of a prolate body (aspect ratio r_ref) yields out-of-plane |pitch|.
+    ratio = track.length_ema / max(track.width_ema, 1.0)
+    if ratio > track.r_ref:
+        track.r_ref = min(6.0, 0.85 * track.r_ref + 0.15 * ratio)
+    denom = max(track.r_ref * track.r_ref - 1.0, 0.5)
+    cos2_pitch = min(1.0, max(0.0, (ratio * ratio - 1.0) / denom))
+    abs_pitch = math.acos(math.sqrt(cos2_pitch))
+
+    # Apparent unforeshortened length estimates relative pinhole depth z_mm.
+    body_mm = FISH_LENGTH_MM if track.label == "fish" else SHRIMP_LENGTH_MM
+    deproj_len = max(
+        track.length_ema / max(math.cos(abs_pitch), 0.35),
+        track.width_ema * track.r_ref * 0.75,
+        4.0,
+    )
+    z_mm = (CAMERA_FOCAL_PX * body_mm) / deproj_len
+    x_mm = ((track.cx - frame_w * 0.5) * z_mm) / CAMERA_FOCAL_PX
+    y_mm = ((track.cy - frame_h * 0.5) * z_mm) / CAMERA_FOCAL_PX
+
+    if not track.has_3d:
+        track.x_mm, track.y_mm, track.z_mm = x_mm, y_mm, z_mm
+        track.has_3d = True
+    else:
+        px, py, pz = track.x_mm, track.y_mm, track.z_mm
+        track.x_mm = 0.6 * px + 0.4 * x_mm
+        track.y_mm = 0.6 * py + 0.4 * y_mm
+        track.z_mm = 0.75 * pz + 0.25 * z_mm
+        if dt > 1e-3:
+            track.vx_mm_s = 0.65 * track.vx_mm_s + 0.35 * ((track.x_mm - px) / dt)
+            track.vy_mm_s = 0.65 * track.vy_mm_s + 0.35 * ((track.y_mm - py) / dt)
+            track.vz_mm_s = 0.75 * track.vz_mm_s + 0.25 * ((track.z_mm - pz) / dt)
+
+    # Pitch sign (+ toward camera, - away from camera) follows depth velocity vz_mm_s.
+    if track.vz_mm_s < -12.0:
+        track.pitch_sign = 1.0
+    elif track.vz_mm_s > 12.0:
+        track.pitch_sign = -1.0
+    target_pitch = track.pitch_sign * abs_pitch
+    track.pitch_rad = 0.65 * track.pitch_rad + 0.35 * target_pitch
+
+    if speed_px >= 1.5:
+        vel_ang = math.atan2(track.vy, track.vx)
+        track.slip_deg = math.degrees(wrap_angle(vel_ang - track.yaw_rad))
+    else:
+        track.slip_deg *= 0.6
+
+
+def track_pose_dict(track):
+    cy = math.cos(track.yaw_rad)
+    sy = math.sin(track.yaw_rad)
+    cp = math.cos(track.pitch_rad)
+    sp = math.sin(track.pitch_rad)
+    return {
+        "x_mm": round(track.x_mm, 1),
+        "y_mm": round(track.y_mm, 1),
+        "z_mm": round(track.z_mm, 1),
+        "vx_mm_s": round(track.vx_mm_s, 1),
+        "vy_mm_s": round(track.vy_mm_s, 1),
+        "vz_mm_s": round(track.vz_mm_s, 1),
+        "yaw_deg": round(math.degrees(track.yaw_rad), 1),
+        "pitch_deg": round(math.degrees(track.pitch_rad), 1),
+        "yaw_rate_dps": round(track.yaw_rate_dps, 1),
+        "slip_deg": round(track.slip_deg, 1),
+        "dir_3d": [round(cp * cy, 3), round(cp * sy, 3), round(-sp, 3)],
+        "length_px": round(track.length_ema, 1),
+        "width_px": round(track.width_ema, 1),
+        "bend": round(track.bend_ema, 3),
+    }
+
+
+def merge_nearby_shrimp(dets, raw_mask):
     if len(dets) <= 1:
         return dets
     used = [False] * len(dets)
@@ -190,23 +513,21 @@ def merge_nearby_shrimp(dets):
         if len(group) == 1:
             merged.append(group[0])
             continue
-        box = np.array(
-            [
-                min(d["box"][0] for d in group),
-                min(d["box"][1] for d in group),
-                max(d["box"][2] for d in group),
-                max(d["box"][3] for d in group),
-            ],
-            dtype=np.float32,
-        )
+        x0 = int(min(d["box"][0] for d in group))
+        y0 = int(min(d["box"][1] for d in group))
+        x1 = int(max(d["box"][2] for d in group))
+        y1 = int(max(d["box"][3] for d in group))
+        box = np.array([x0, y0, x1, y1], dtype=np.float32)
+        sub_mask = raw_mask[y0:y1, x0:x1] > 0
         merged.append(
             {
                 **group[0],
                 "box": box,
-                "cx": float((box[0] + box[2]) * 0.5),
-                "cy": float((box[1] + box[3]) * 0.5),
+                "cx": float((x0 + x1) * 0.5),
+                "cy": float((y0 + y1) * 0.5),
                 "area": sum(d["area"] for d in group),
                 "score": max(d["score"] for d in group),
+                "shape": silhouette_pca(sub_mask, x1 - x0, y1 - y0),
             }
         )
     return merged
@@ -238,16 +559,17 @@ def suppress_mirror_fish(dets):
 
 
 class AquariumTracker:
-    def __init__(self, waterline_y=DEFAULT_WATERLINE_Y):
-        self.waterline_y = waterline_y
+    def __init__(self):
         self.reset()
 
     def reset(self):
         self.bg_bgr = None
         self.prev_blur = None
         self.activity = None
+        self._last_act_field = None
         self.bg_a = None
         self.bg_b = None
+        self.bg_s = None
         self.bg_v = None
         self.noise_ema = None
         self.frame_count = 0
@@ -258,47 +580,19 @@ class AquariumTracker:
     def warming_up(self):
         return self.frame_count < WARMUP_FRAMES
 
-    def _detect_warm(self, hsv, lab, y0, temporal_noisy):
+    def _detect_warm(self, hsv, lab, temporal_noisy, act_field, duck_halo):
         # Two-scale Lab a* contrast: tight scale pops tiny shrimp, wide scale captures the pleco
-        # without flagging broad smooth warm sunset backlight.
+        # without flagging broad smooth warm backlight.
         a_u8 = lab[:, :, 1]
         b_u8 = lab[:, :, 2]
-        h, w = a_u8.shape
-        a_bg_tight = cv2.resize(
-            cv2.GaussianBlur(
-                cv2.resize(
-                    a_u8, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA
-                ),
-                (0, 0),
-                6,
-            ),
-            (w, h),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        a_bg_wide = cv2.resize(
-            cv2.GaussianBlur(
-                cv2.resize(
-                    a_u8, (max(1, w // 8), max(1, h // 8)), interpolation=cv2.INTER_AREA
-                ),
-                (0, 0),
-                12,
-            ),
-            (w, h),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        ad_tight = cv2.subtract(a_u8, a_bg_tight)
-        ad_wide = cv2.subtract(a_u8, a_bg_wide)
-        mt, st = cv2.meanStdDev(ad_tight)
-        mw, sw = cv2.meanStdDev(ad_wide)
-        noisy = temporal_noisy or float(st[0, 0]) >= HIGH_ISO_CHROMA_STD
-        thr_t = max(
-            11,
-            int(round(float(mt[0, 0]) + (6.2 if noisy else 4.5) * float(st[0, 0]))),
-        )
-        thr_w = max(
-            8,
-            int(round(float(mw[0, 0]) + (4.5 if noisy else 3.0) * float(sw[0, 0]))),
-        )
+        ad_tight = cv2.subtract(a_u8, local_blur(a_u8, 4, 6))
+        ad_wide = cv2.subtract(a_u8, local_blur(a_u8, 8, 12))
+        # Use 90th percentile instead of std so large warm background objects cannot blind shrimp detection.
+        p90_t = float(np.percentile(ad_tight[::4, ::4], 90))
+        p90_w = float(np.percentile(ad_wide[::4, ::4], 90))
+        noisy = temporal_noisy or p90_t >= HIGH_ISO_CHROMA_P90
+        thr_t = max(14, int(round((3.4 if noisy else 2.8) * p90_t)))
+        thr_w = max(8, int(round((2.6 if noisy else 1.7) * p90_w)))
 
         hue, sat, val = cv2.split(hsv)
 
@@ -340,9 +634,9 @@ class AquariumTracker:
             fish_dets.append(
                 {
                     "source": "fish_chroma",
-                    "box": np.array([x, y + y0, x + bw, y + bh + y0], dtype=np.float32),
+                    "box": np.array([x, y, x + bw, y + bh], dtype=np.float32),
                     "cx": float(cf[i][0]),
-                    "cy": float(cf[i][1] + y0),
+                    "cy": float(cf[i][1]),
                     "area": float(area),
                     "score": float(np.clip(mean_dw / 25.0, 0.4, 1.0)),
                     "green": 0.0,
@@ -351,14 +645,14 @@ class AquariumTracker:
                     "yellow_frac": 1.0,
                     "med_a": med_a,
                     "med_v": med_v,
+                    "shape": silhouette_pca(sub, bw, bh),
                 }
             )
         # Mask dimmer fragmented amber glass reflections next to a detected pleco so they cannot spawn shrimp boxes.
         for sx, sy, sbw, sbh in small_amber:
-            sy_abs = sy + y0
             for fd in fish_dets:
                 fx0, fy0, fx1, fy1 = fd["box"]
-                if sy_abs + sbh >= fy0 - 8 and sy_abs <= fy1 + 8:
+                if sy + sbh >= fy0 - 8 and sy <= fy1 + 8:
                     h_gap = max(0.0, max(sx - fx1, fx0 - (sx + sbw)))
                     if h_gap <= 45.0:
                         warm_fish_mask[
@@ -368,20 +662,21 @@ class AquariumTracker:
                         break
         fish_dets = suppress_mirror_fish(fish_dets)
 
-        # Cap V <= 158 on orange hues (12..22) to exclude bright backlit sunset glass along black seams.
-        warm_shrimp_hue = (hue <= 11) | (hue >= 165) | ((hue <= 22) & (val <= 158))
+        # Cap V <= 155 on orange hues (12..18) to exclude bright glass and warm objects behind the tank.
+        warm_shrimp_hue = (hue <= 11) | (hue >= 165) | ((hue <= 18) & (val <= 155))
         shrimp_raw = (
             warm_shrimp_hue
-            & (sat >= (145 if noisy else 110))
+            & (sat >= (145 if noisy else 115))
             & (val >= 25)
-            & (a_u8 >= (135 if noisy else 130))
+            & (a_u8 >= (138 if noisy else 133))
             & (ad_tight >= thr_t)
             & (warm_fish_mask == 0)
+            & (~duck_halo)
         ).astype(np.uint8)
         sm = cv2.morphologyEx(shrimp_raw, cv2.MORPH_OPEN, K_OPEN)
         closed = cv2.morphologyEx(sm, cv2.MORPH_CLOSE, K_SHRIMP_CLOSE)
 
-        min_area = 28 if noisy else SHRIMP_MIN_AREA
+        min_area = max(SHRIMP_MIN_AREA, 80) if noisy else SHRIMP_MIN_AREA
         shrimp_dets = []
         ns, _, ss, cs = cv2.connectedComponentsWithStats(closed)
         for i in range(1, ns):
@@ -391,25 +686,31 @@ class AquariumTracker:
             sub_raw = sm[y : y + bh, x : x + bw] > 0
             if int(sub_raw.sum()) < min_area:
                 continue
+            if act_field is not None and float(act_field[y : y + bh, x : x + bw].mean()) >= 0.25:
+                continue
+            box_h = float(np.median(hue[y : y + bh, x : x + bw][sub_raw]))
+            if 11 < box_h < 165 and float(np.median(val[y : y + bh, x : x + bw])) > 165:
+                continue
             mean_dt = float(ad_tight[y : y + bh, x : x + bw][sub_raw].mean())
             shrimp_dets.append(
                 {
                     "source": "shrimp_chroma",
-                    "box": np.array([x, y + y0, x + bw, y + bh + y0], dtype=np.float32),
+                    "box": np.array([x, y, x + bw, y + bh], dtype=np.float32),
                     "cx": float(cs[i][0]),
-                    "cy": float(cs[i][1] + y0),
+                    "cy": float(cs[i][1]),
                     "area": float(area),
                     "score": float(np.clip((mean_dt - 6.0) / 32.0, 0.25, 1.0)),
                     "green": 0.0,
                     "red_frac": 1.0,
                     "blue_frac": 0.0,
                     "yellow_frac": 0.0,
+                    "shape": silhouette_pca(sub_raw, bw, bh),
                 }
             )
-        shrimp_dets = merge_nearby_shrimp(shrimp_dets)
+        shrimp_dets = merge_nearby_shrimp(shrimp_dets, sm)
         return fish_dets, shrimp_dets, (sm > 0) | (warm_fish_mask > 0), noisy
 
-    def _detect_motion(self, blur, hsv, lab, warm_mask, chroma_dets, y0):
+    def _detect_motion(self, blur, hsv, lab, warm_mask, chroma_dets, duck_white):
         a_u8 = lab[:, :, 1]
         b_u8 = lab[:, :, 2]
         hue, sat, val = cv2.split(hsv)
@@ -420,8 +721,9 @@ class AquariumTracker:
             self.activity = np.zeros(blur.shape[:2], dtype=np.float32)
             self.bg_a = a_u8.astype(np.float32)
             self.bg_b = b_u8.astype(np.float32)
+            self.bg_s = sat.astype(np.float32)
             self.bg_v = val.astype(np.float32)
-            return []
+            return [], None
 
         step_diff = max_channel_diff(blur, self.prev_blur)
         self.prev_blur = blur
@@ -442,61 +744,81 @@ class AquariumTracker:
             for track in self.tracks:
                 if track.confirmed:
                     tx0, ty0, tx1, ty1 = track.box.astype(int)
-                    snap[
-                        max(0, ty0 - y0 - 8) : max(0, ty1 - y0 + 8),
-                        max(0, tx0 - 8) : tx1 + 8,
-                    ] = False
+                    snap[max(0, ty0 - 8) : ty1 + 8, max(0, tx0 - 8) : tx1 + 8] = False
             self.bg_bgr[snap] = blur[snap].astype(np.float32)
             self.bg_a[snap] = a_u8[snap].astype(np.float32)
             self.bg_b[snap] = b_u8[snap].astype(np.float32)
+            self.bg_s[snap] = sat[snap].astype(np.float32)
             self.bg_v[snap] = val[snap].astype(np.float32)
-            return []
+            return [], None
 
         self.noise_ema = 0.9 * self.noise_ema + 0.1 * step_mean
+        bg_thresh = max(BG_DIFF_THRESH, int(round(6.5 * self.noise_ema)))
+        fg_raw = diff > bg_thresh
+        # Dilate raw motion into the flicker map even during warmup so swaying surface roots
+        # and plant tips are already mapped before any motion track can confirm.
+        fg_dilated = cv2.dilate(fg_raw.astype(np.uint8), K_FLICKER_DILATE)
 
         if self.frame_count <= WARMUP_FRAMES:
-            cv2.accumulateWeighted(blur, self.bg_bgr, 0.2)
-            cv2.accumulateWeighted(a_u8, self.bg_a, 0.2)
-            cv2.accumulateWeighted(b_u8, self.bg_b, 0.2)
-            cv2.accumulateWeighted(val, self.bg_v, 0.2)
-            return []
+            cv2.accumulateWeighted(blur, self.bg_bgr, 0.15)
+            cv2.accumulateWeighted(a_u8, self.bg_a, 0.15)
+            cv2.accumulateWeighted(b_u8, self.bg_b, 0.15)
+            cv2.accumulateWeighted(sat, self.bg_s, 0.15)
+            cv2.accumulateWeighted(val, self.bg_v, 0.15)
+            if self.frame_count >= 3:
+                cv2.accumulateWeighted(fg_dilated, self.activity, 0.12)
+            return [], None
 
         bg_a_u8 = cv2.convertScaleAbs(self.bg_a)
         bg_b_u8 = cv2.convertScaleAbs(self.bg_b)
+        bg_s_u8 = cv2.convertScaleAbs(self.bg_s)
         bg_v_u8 = cv2.convertScaleAbs(self.bg_v)
-        bg_thresh = max(BG_DIFF_THRESH, int(round(6.5 * self.noise_ema)))
-        fg_raw = diff > bg_thresh
 
         upd_mask = np.full(blur.shape[:2], 255, dtype=np.uint8)
         for track in self.tracks:
             if track.confirmed and track.misses == 0:
                 tx0, ty0, tx1, ty1 = track.box.astype(int)
-                upd_mask[
-                    max(0, ty0 - y0 - 4) : max(0, ty1 - y0 + 4),
-                    max(0, tx0 - 4) : tx1 + 4,
-                ] = 0
+                upd_mask[max(0, ty0 - 4) : ty1 + 4, max(0, tx0 - 4) : tx1 + 4] = 0
         cv2.accumulateWeighted(blur, self.bg_bgr, BG_ALPHA, upd_mask)
         cv2.accumulateWeighted(a_u8, self.bg_a, BG_ALPHA, upd_mask)
         cv2.accumulateWeighted(b_u8, self.bg_b, BG_ALPHA, upd_mask)
+        cv2.accumulateWeighted(sat, self.bg_s, BG_ALPHA, upd_mask)
         cv2.accumulateWeighted(val, self.bg_v, BG_ALPHA, upd_mask)
-        cv2.accumulateWeighted(fg_raw.astype(np.uint8), self.activity, FLICKER_ALPHA)
+        cv2.accumulateWeighted(fg_dilated, self.activity, FLICKER_ALPHA)
 
-        # Exclude green plant pixels and bright desaturated glass exposed when a green leaf sways away.
+        act_field = local_blur(self.activity, 4, 5)
+        self._last_act_field = act_field
+
+        # Exclude green foliage, uncovered bright glass, localized bright-white duckweed fronds
+        # (with chromatic halo and vacated ghosts), and LED-lit bright blue duckweed roots.
         green_curr = (hue >= 25) & (hue <= 90) & (sat >= 35) & (val >= 25) & (a_u8 <= 125)
         uncovered_glass = (bg_a_u8 <= 124) & (sat < 42) & (cv2.subtract(val, bg_v_u8) >= 12)
-        fg = np.where(
-            fg_raw & (~green_curr) & (~uncovered_glass) & (self.activity < FLICKER_MAX),
-            np.uint8(255),
-            np.uint8(0),
+        v_diff_bg = cv2.subtract(bg_v_u8, local_blur(bg_v_u8, 4, 6))
+        duck_bg = ((bg_v_u8 >= 185) & (bg_s_u8 <= 120) & (v_diff_bg >= 30)) | (
+            (bg_v_u8 >= 225) & (bg_a_u8 <= 130) & (v_diff_bg >= 20)
         )
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, K_OPEN)
-        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, K_MOT_CLOSE)
+        duck_halo = cv2.dilate((duck_white | duck_bg).astype(np.uint8), K_DUCK_DILATE) > 0
+        blue_root_glare = (
+            (hue >= 85) & (hue <= 130) & (val >= 135) & (cv2.subtract(val, bg_v_u8) >= 8)
+        )
+
+        fg_clean = (
+            fg_raw
+            & (~green_curr)
+            & (~uncovered_glass)
+            & (~duck_halo)
+            & (~blue_root_glare)
+            & (self.activity < FLICKER_MAX)
+            & (act_field < FLICKER_MAX)
+        )
+        fg_open = cv2.morphologyEx(fg_clean.astype(np.uint8) * 255, cv2.MORPH_OPEN, K_OPEN)
+        fg = cv2.morphologyEx(fg_open, cv2.MORPH_CLOSE, K_MOT_CLOSE)
 
         n, labels, stats, centroids = cv2.connectedComponentsWithStats(fg)
         if n <= 1:
-            return []
+            return [], act_field
 
-        # Measure blue shift relative to background so static blue LED glare on the filter stays excluded.
+        # Measure blue shift relative to background; real blue dream shrimp stay dark (V < 135).
         b_drop = cv2.subtract(bg_b_u8, b_u8)
         yellow = (hue >= 12) & (hue <= 24) & (sat >= 120) & (val >= 40) & (b_u8 >= 145)
         blue = (
@@ -504,6 +826,7 @@ class AquariumTracker:
             & (hue <= 132)
             & (sat >= 85)
             & (val >= 15)
+            & (val < 135)
             & (b_u8 <= 122)
             & (b_drop >= 5)
         )
@@ -513,53 +836,64 @@ class AquariumTracker:
             x, y, bw, bh, area = stats[i]
             if area < MOTION_MIN_AREA or area > MOTION_MAX_AREA:
                 continue
-            if y <= 2 and bh <= 10 and bw > bh * 2.5:
-                continue
             sub = labels[y : y + bh, x : x + bw] == i
-            box = np.array([x, y + y0, x + bw, y + bh + y0], dtype=np.float32)
+            if float(act_field[y : y + bh, x : x + bw][sub].mean()) >= FLICKER_BLOB_MAX:
+                continue
+            box = np.array([x, y, x + bw, y + bh], dtype=np.float32)
             w_frac = float(warm_mask[y : y + bh, x : x + bw][sub].mean())
             if w_frac >= 0.20 or any(box_iou(box, cd["box"]) > 0.2 for cd in chroma_dets):
                 continue
             g_frac = float(green_curr[y : y + bh, x : x + bw][sub].mean())
             if g_frac > GREEN_MAX_FRAC:
                 continue
+            if float(np.percentile(val[y : y + bh, x : x + bw][sub], 90)) >= 200:
+                continue
             b_frac = float(blue[y : y + bh, x : x + bw][sub].mean())
             y_frac = float(yellow[y : y + bh, x : x + bw][sub].mean())
+            # Fit PCA to unclosed fg_open pixels when available so 7x7 close does not fatten shrimp width.
+            sub_tight = sub & (fg_open[y : y + bh, x : x + bw] > 0)
+            shape_mask = sub_tight if int(sub_tight.sum()) >= 6 else sub
             dets.append(
                 {
                     "source": "motion",
                     "box": box,
                     "cx": float(centroids[i][0]),
-                    "cy": float(centroids[i][1] + y0),
+                    "cy": float(centroids[i][1]),
                     "area": float(area),
                     "score": float(np.clip(area / 350.0, 0.25, 0.99)),
                     "green": g_frac,
                     "red_frac": 0.0,
                     "blue_frac": b_frac,
                     "yellow_frac": y_frac,
+                    "shape": silhouette_pca(shape_mask, bw, bh),
                 }
             )
-        return dets
+        return dets, act_field
 
-    def update(self, frame, waterline_y=None):
-        if waterline_y is not None and waterline_y != self.waterline_y:
-            self.waterline_y = waterline_y
-            self.reset()
-
+    def update(self, frame, dt=0.05):
         self.frame_count += 1
-        y0 = int(np.clip(self.waterline_y, 0, frame.shape[0] - 20))
-        roi = frame[y0:, :]
+        frame_h, frame_w = frame.shape[:2]
         temporal_noisy = self.noise_ema is not None and self.noise_ema > HIGH_ISO_NOISE
         ksize = (5, 5) if temporal_noisy else (3, 3)
-        blur = cv2.GaussianBlur(roi, ksize, 0)
+        blur = cv2.GaussianBlur(frame, ksize, 0)
         hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
         lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
 
+        hue, sat, val = cv2.split(hsv)
+        v_diff_curr = cv2.subtract(val, local_blur(val, 4, 6))
+        duck_white = ((val >= 185) & (sat <= 120) & (v_diff_curr >= 30)) | (
+            (val >= 225) & (hue >= 25) & (v_diff_curr >= 20)
+        )
+        duck_halo = cv2.dilate(duck_white.astype(np.uint8), K_DUCK_DILATE) > 0
+
+        act_field = self._last_act_field if self.frame_count > WARMUP_FRAMES else None
         fish_dets, shrimp_dets, warm_mask, noisy = self._detect_warm(
-            hsv, lab, y0, temporal_noisy
+            hsv, lab, temporal_noisy, act_field, duck_halo
         )
         chroma_dets = fish_dets + shrimp_dets
-        mot_dets = self._detect_motion(blur, hsv, lab, warm_mask, chroma_dets, y0)
+        mot_dets, _ = self._detect_motion(
+            blur, hsv, lab, warm_mask, chroma_dets, duck_white
+        )
         dets = chroma_dets + mot_dets
 
         min_chroma_hits = CHROMA_MIN_HITS_NOISY if noisy else CHROMA_MIN_HITS
@@ -610,6 +944,7 @@ class AquariumTracker:
                 disp = float(np.hypot(track.cx - track.anchor_x, track.cy - track.anchor_y))
                 if disp > track.max_disp:
                     track.max_disp = disp
+                update_track_pose(track, det, dt, frame_w, frame_h)
                 track.trail.append((int(round(track.cx)), int(round(track.cy))))
                 if not track.confirmed:
                     if track.source != "motion" and track.hits >= min_chroma_hits:
@@ -659,6 +994,7 @@ class AquariumTracker:
                 blue_ema=det["blue_frac"],
                 yellow_ema=det["yellow_frac"],
             )
+            update_track_pose(track, det, dt, frame_w, frame_h)
             track.trail.append((int(round(track.cx)), int(round(track.cy))))
             self.tracks.append(track)
 
@@ -672,6 +1008,7 @@ class AquariumTracker:
                 "green": float(track.green),
                 "speed": round(float(np.hypot(track.vx, track.vy)), 2),
                 "trail": list(track.trail),
+                "pose": track_pose_dict(track),
             }
             for track in self.tracks
             if track.confirmed and track.misses <= 4
@@ -725,8 +1062,9 @@ def capture_loop():
 
 
 def tracker_worker():
-    tracker = AquariumTracker(DEFAULT_WATERLINE_Y)
+    tracker = AquariumTracker()
     last_seq = -1
+    last_ts = None
     ms_ema = None
     while True:
         with frame_cond:
@@ -738,11 +1076,11 @@ def tracker_worker():
             reset = state["reset_requested"]
             state["reset_requested"] = False
             enabled = state["enabled"]
-            waterline_y = state["waterline_y"]
             seq = state["frame_seq"]
             frame = state["frame"] if enabled else None
         if reset:
             tracker.reset()
+            last_ts = None
         if seq == last_seq:
             continue
         last_seq = seq
@@ -750,10 +1088,15 @@ def tracker_worker():
             continue
 
         started = time.perf_counter()
+        wall_ts = time.time()
+        dt = 0.05 if last_ts is None else min(0.5, max(0.01, started - last_ts))
+        last_ts = started
         try:
-            detections = tracker.update(frame, waterline_y=waterline_y)
+            detections = tracker.update(frame, dt=dt)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             ms_ema = elapsed_ms if ms_ema is None else (0.85 * ms_ema + 0.15 * elapsed_ms)
+            with log_lock:
+                pose_logger.write(wall_ts, seq, detections)
             with state_lock:
                 if state["enabled"]:
                     state["detections"] = detections
@@ -767,6 +1110,71 @@ def tracker_worker():
             time.sleep(0.5)
 
 
+def draw_pose_overlay(frame, detection):
+    pose = detection.get("pose")
+    if not pose:
+        return
+    box = detection["box"]
+    cx = float((box[0] + box[2]) * 0.5)
+    cy = float((box[1] + box[3]) * 0.5)
+    dx, dy, _ = pose["dir_3d"]
+    axis_len = max(14.0, min(42.0, pose["length_px"] * 0.65))
+    pitch = pose["pitch_deg"]
+    # Color heading arrow by out-of-plane pitch: green = toward camera, magenta = away, yellow = level.
+    if pitch > 15.0:
+        arrow_color = (80, 230, 80)
+    elif pitch < -15.0:
+        arrow_color = (220, 90, 240)
+    else:
+        arrow_color = (0, 230, 255)
+    ex = int(round(cx + dx * axis_len))
+    ey = int(round(cy + dy * axis_len))
+    cv2.arrowedLine(
+        frame,
+        (int(round(cx)), int(round(cy))),
+        (ex, ey),
+        arrow_color,
+        2,
+        cv2.LINE_AA,
+        tipLength=0.35,
+    )
+    # Short transverse width tick shows apparent body cross-section perpendicular to yaw.
+    yaw_rad = math.radians(pose["yaw_deg"])
+    px, py = -math.sin(yaw_rad), math.cos(yaw_rad)
+    half_w = max(3.0, min(16.0, pose["width_px"] * 0.5))
+    cv2.line(
+        frame,
+        (int(round(cx - px * half_w)), int(round(cy - py * half_w))),
+        (int(round(cx + px * half_w)), int(round(cy + py * half_w))),
+        arrow_color,
+        1,
+        cv2.LINE_AA,
+    )
+    pose_text = f"z{int(round(pose['z_mm'] / 10.0))}cm p{int(round(pitch)):+d}"
+    tx = int(box[0])
+    ty = min(frame.shape[0] - 6, int(box[3]) + 13)
+    cv2.putText(
+        frame,
+        pose_text,
+        (tx + 1, ty + 1),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.38,
+        (0, 0, 0),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        pose_text,
+        (tx, ty),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.38,
+        arrow_color,
+        1,
+        cv2.LINE_AA,
+    )
+
+
 def render_frame():
     with state_lock:
         enabled = state["enabled"]
@@ -774,12 +1182,9 @@ def render_frame():
         if raw is None:
             return None
         frame = raw.copy() if enabled else raw
-        waterline_y = state["waterline_y"]
         detections = list(state["detections"]) if enabled else ()
 
     if enabled:
-        if 0 < waterline_y < frame.shape[0]:
-            cv2.line(frame, (0, waterline_y), (frame.shape[1], waterline_y), (140, 140, 140), 1)
         for detection in detections:
             color = detection["color"]
             trail = detection["trail"]
@@ -788,6 +1193,7 @@ def render_frame():
                 cv2.polylines(frame, [pts], False, color, 2, cv2.LINE_AA)
             x0, y0, x1, y1 = detection["box"].astype(int)
             cv2.rectangle(frame, (x0 - 2, y0 - 2), (x1 + 2, y1 + 2), color, 2)
+            draw_pose_overlay(frame, detection)
             label = f"{detection['label']} #{detection['id']}"
             ty = max(16, y0 - 6)
             cv2.putText(
@@ -840,6 +1246,9 @@ def stream():
 
 @app.get("/api/status")
 def status():
+    with log_lock:
+        rec_path = pose_logger.path
+        rec_rows = pose_logger.rows
     with state_lock:
         counts = {}
         for detection in state["detections"]:
@@ -849,7 +1258,9 @@ def status():
             "model_loading": False,
             "enabled": state["enabled"],
             "warmup": state["warmup"],
-            "waterline_y": state["waterline_y"],
+            "recording": rec_path is not None,
+            "recording_path": rec_path,
+            "recording_rows": rec_rows,
             "error": state["error"],
             "inference_ms": state["inference_ms"],
             "inference_fps": state["fps"],
@@ -869,15 +1280,17 @@ def segmentation(update: SegmentationUpdate):
     return {"enabled": update.enabled}
 
 
-@app.post("/api/config")
-def config(update: ConfigUpdate):
-    with frame_cond:
-        state["waterline_y"] = update.waterline_y
-        state["reset_requested"] = True
-        state["warmup"] = True
-        state["detections"] = []
-        frame_cond.notify_all()
-    return {"waterline_y": update.waterline_y}
+@app.post("/api/recording")
+def recording(update: RecordingUpdate):
+    with log_lock:
+        if update.enabled:
+            try:
+                path = pose_logger.start(update.path, allow_outside=False)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"recording": True, "path": path}
+        pose_logger.stop()
+        return {"recording": False, "path": None}
 
 
 @app.get("/api/detections")
@@ -891,6 +1304,7 @@ def detections():
                 "box": [round(float(v), 1) for v in detection["box"].tolist()],
                 "green": round(detection["green"], 3),
                 "speed": detection["speed"],
+                "pose": detection["pose"],
             }
             for detection in state["detections"]
         ]

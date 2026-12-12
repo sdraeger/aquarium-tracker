@@ -7,3 +7,6 @@ __pycache__/
 *.jpg
 *.mjpg
 *.mp4
+*.csv
+*.jsonl
+recordings/
