@@ -23,6 +23,7 @@ COLORS = {"shrimp": (0, 0, 255), "fish": (255, 160, 0)}
 
 DEFAULT_WATERLINE_Y = int(os.getenv("WATERLINE_Y", "460"))
 TRACKING_ENABLED = os.getenv("TRACKING_ENABLED", "1") != "0"
+ROTATE_180 = os.getenv("ROTATE_180", "1") != "0"
 WARMUP_FRAMES = 10
 BG_ALPHA = 0.005
 BG_DIFF_THRESH = 22
@@ -691,7 +692,8 @@ def capture_loop():
     current_url = None
     while True:
         with state_lock:
-            url = RTSP_URL if state["enabled"] else RTSP_SUB_URL
+            enabled = state["enabled"]
+            url = RTSP_URL if enabled else RTSP_SUB_URL
         if url != current_url:
             if capture is not None:
                 capture.release()
@@ -709,8 +711,12 @@ def capture_loop():
             current_url = None
             time.sleep(1)
             continue
-        if (frame.shape[1], frame.shape[0]) != FRAME_SIZE:
+        if enabled and (frame.shape[1], frame.shape[0]) != FRAME_SIZE:
             frame = cv2.resize(frame, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
+        elif not enabled and frame.shape[1] > FRAME_SIZE[0]:
+            frame = cv2.resize(frame, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
+        if ROTATE_180:
+            frame = cv2.rotate(frame, cv2.ROTATE_180)
         with frame_cond:
             state["frame"] = frame
             state["frame_seq"] += 1
@@ -725,7 +731,8 @@ def tracker_worker():
     while True:
         with frame_cond:
             frame_cond.wait_for(
-                lambda: state["frame_seq"] != last_seq or state["reset_requested"],
+                lambda: (state["enabled"] and state["frame_seq"] != last_seq)
+                or state["reset_requested"],
                 timeout=0.5,
             )
             reset = state["reset_requested"]
@@ -738,9 +745,8 @@ def tracker_worker():
             tracker.reset()
         if seq == last_seq:
             continue
-        # mark the frame seen even when disabled, or wait_for returns at once and the loop spins
         last_seq = seq
-        if not enabled or frame is None:
+        if not enabled or frame is None or (frame.shape[1], frame.shape[0]) != FRAME_SIZE:
             continue
 
         started = time.perf_counter()
@@ -763,12 +769,13 @@ def tracker_worker():
 
 def render_frame():
     with state_lock:
-        frame = None if state["frame"] is None else state["frame"].copy()
         enabled = state["enabled"]
+        raw = state["frame"]
+        if raw is None:
+            return None
+        frame = raw.copy() if enabled else raw
         waterline_y = state["waterline_y"]
-        detections = list(state["detections"])
-    if frame is None:
-        return None
+        detections = list(state["detections"]) if enabled else ()
 
     if enabled:
         if 0 < waterline_y < frame.shape[0]:
@@ -821,7 +828,6 @@ def mjpeg_stream():
         ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if ok:
             yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg.tobytes() + b"\r\n"
-        time.sleep(0.05)
 
 
 @app.get("/stream.mjpg")

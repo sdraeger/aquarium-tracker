@@ -41,6 +41,7 @@ curl -X POST http://127.0.0.1:8091/api/segmentation -H 'Content-Type: applicatio
 | `CAMERA_RTSP_SUB_URL` | `CAMERA_RTSP_URL` | Optional substream read while tracking is off |
 | `WATERLINE_Y` | `460` | Row cutoff in pixels; rows above it are skipped |
 | `TRACKING_ENABLED` | `1` | Set to `0` to start with tracking disabled |
+| `ROTATE_180` | `1` | Set to `0` to disable 180-degree image rotation |
 | `PLECO_MIN_AREA` | `700` | Minimum pixel area for golden-amber `fish` blobs |
 | `FISH_MIN_AREA` | `850` | Minimum pixel area for moving non-red, non-blue `fish` blobs |
 | `HOST` | `127.0.0.1` | Bind address |
