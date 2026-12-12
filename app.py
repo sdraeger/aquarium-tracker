@@ -736,9 +736,12 @@ def tracker_worker():
             frame = state["frame"] if enabled else None
         if reset:
             tracker.reset()
-        if not enabled or frame is None or seq == last_seq:
+        if seq == last_seq:
             continue
+        # mark the frame seen even when disabled, or wait_for returns at once and the loop spins
         last_seq = seq
+        if not enabled or frame is None:
+            continue
 
         started = time.perf_counter()
         try:
