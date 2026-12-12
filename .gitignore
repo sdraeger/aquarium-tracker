@@ -9,4 +9,9 @@ __pycache__/
 *.mp4
 *.csv
 *.jsonl
+*.pt
+*.onnx
 recordings/
+dataset/
+runs/
+models/

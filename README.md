@@ -1,6 +1,6 @@
 # aquarium-tracker
 
-Shrimp and fish tracker for a fixed RTSP camera outside an aquarium. It uses OpenCV color contrast, EMA background subtraction, and Hungarian matching on CPU to keep up with the live stream.
+Shrimp and fish tracker with lightweight monocular 3D pose estimation for a fixed RTSP camera outside an aquarium. It runs a fine-tuned YOLO11n ONNX detector via `cv2.dnn` when `models/aquarium-yolo11n.onnx` is present, or falls back to OpenCV color and motion detection, paired with Hungarian matching and CSV/JSONL trajectory logging.
 
 ## Install
 
@@ -33,6 +33,24 @@ curl -X POST http://127.0.0.1:8091/api/segmentation -H 'Content-Type: applicatio
 curl -X POST http://127.0.0.1:8091/api/recording -H 'Content-Type: application/json' -d '{"enabled": true, "path": "swim.jsonl"}'
 ```
 
+## Training a custom YOLO11n detector
+
+Install training dependencies (only needed on the training machine; inference in `app.py` uses `cv2.dnn` directly):
+
+```sh
+pip install ultralytics onnx onnxslim
+```
+
+Capture frames from your camera, label shrimp and fish in the local browser tool, and train + export ONNX:
+
+```sh
+python yolo_pipeline.py capture --count 80 --interval 2.5
+python yolo_pipeline.py label --port 8095
+python yolo_pipeline.py train --epochs 80 --imgsz 960 544
+```
+
+Training writes `models/aquarium-yolo11n.onnx` and `models/aquarium-yolo11n.json`. Restart `app.py` (or copy `models/aquarium-yolo11n.*` to your deployment host) and it switches to `YOLO11n` automatically.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -41,6 +59,10 @@ curl -X POST http://127.0.0.1:8091/api/recording -H 'Content-Type: application/j
 | `CAMERA_RTSP_SUB_URL` | `CAMERA_RTSP_URL` | Optional substream read while tracking is off |
 | `TRACKING_ENABLED` | `1` | Set to `0` to start with tracking disabled |
 | `ROTATE_180` | `1` | Set to `0` to disable 180-degree image rotation |
+| `YOLO_MODEL` | `models/aquarium-yolo11n.onnx` if present | Path to an exported YOLO11n ONNX model (uses OpenCV fallback when absent) |
+| `YOLO_CONF` | `0.30` | Confidence threshold for YOLO detections |
+| `YOLO_IOU` | `0.45` | NMS IoU threshold for YOLO detections |
+| `MOTION_MIN_AREA` | `120` | Minimum moving blob area in pixels (OpenCV fallback) |
 | `POSE_LOG_PATH` | unset | Optional `.csv` or `.jsonl` file path to log trajectories on startup |
 | `CAMERA_FOCAL_PX` | `900` | Approximate pinhole focal length in pixels at 1280x720 |
 | `SHRIMP_LENGTH_MM` | `20` | Nominal shrimp body length in mm for relative depth scaling |
@@ -63,14 +85,14 @@ curl -X POST http://127.0.0.1:8091/api/recording -H 'Content-Type: application/j
 
 ## Limits
 
-- Threshold constants at the top of [app.py](app.py) are tuned for a planted tank with red or orange shrimp, blue or translucent shrimp, and a larger golden-amber fish.
-- Stationary warm shrimp and golden-amber fish are found with two-scale Lab `a*` contrast. Stationary translucent or dark shrimp appear only after they move; once confirmed, background updates pause inside their matched bounding boxes.
-- Green foliage, bright glass uncovered by swaying leaves, bright white duckweed fronds, LED-lit blue surface roots, and persistently flickering sway zones are excluded from motion. Small HEVC keyframe quantization jumps update only non-tracked background pixels with low difference from the current model.
+- In OpenCV fallback mode, threshold constants at the top of [app.py](app.py) are tuned for a planted tank with red or orange shrimp, blue or translucent shrimp, and a larger golden-amber fish; stationary translucent or dark shrimp appear only after they move.
+- In OpenCV fallback mode, green foliage, bright glass uncovered by swaying leaves, bright white duckweed fronds, LED-lit blue surface roots, and persistently flickering sway zones are excluded from motion. Small HEVC keyframe quantization jumps update only non-tracked background pixels with low difference from the current model.
 - Monocular 3D pose comes from silhouette PCA, aspect-ratio foreshortening (pitch magnitude), and apparent body scale (relative depth and pitch sign). It does not estimate roll around the long axis, and metric depth scales with `SHRIMP_LENGTH_MM` and `CAMERA_FOCAL_PX`.
 
 ## Files
 
-- [app.py](app.py): FastAPI server, `AquariumTracker`, monocular 3D pose estimator, and trajectory logger.
+- [app.py](app.py): FastAPI server, `YoloOnnxDetector` (`cv2.dnn`), OpenCV fallback tracker, monocular 3D pose estimator, and trajectory logger.
+- [yolo_pipeline.py](yolo_pipeline.py): CLI for RTSP/video frame capture, local browser box labeling, and YOLO11n training + ONNX export.
 - [index.html](index.html): Browser viewer with tracking and pose-logging toggles.
 - [app_sam3.py](app_sam3.py): SAM 3.1 server using MLX on Apple Silicon (requires `pillow` and `mlx-vlm`; optional env vars `SAM_MODEL`, `SHRIMP_THRESHOLD`, `FISH_THRESHOLD`).
 - [benchmark.py](benchmark.py): Resolution and feature-cache benchmark for `mlx-community/sam3.1-bf16` (reads `CAMERA_RTSP_URL`).

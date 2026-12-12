@@ -47,16 +47,17 @@
         checkbox.checked = data.enabled;
         recording.checked = Boolean(data.recording);
         let text;
+        const engine = data.detector === 'yolo' ? 'YOLO11n' : 'OpenCV tracker';
         if (data.error) {
           text = data.error;
         } else if (!data.enabled) {
           text = 'Live camera · tracking off';
         } else if (data.warmup) {
-          text = 'OpenCV tracker · warming up background…';
+          text = `${engine} · warming up background…`;
         } else if (data.inference_ms !== null) {
-          text = `OpenCV tracker · ${data.inference_ms} ms (${data.inference_fps} max fps)`;
+          text = `${engine} · ${data.inference_ms} ms (${data.inference_fps} max fps)`;
         } else {
-          text = 'OpenCV tracker · waiting for frame…';
+          text = `${engine} · waiting for frame…`;
         }
         if (data.recording) {
           text += ` · logging (${data.recording_rows} rows)`;

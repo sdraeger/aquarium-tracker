@@ -28,6 +28,10 @@ COLORS = {"shrimp": (0, 0, 255), "fish": (255, 160, 0)}
 TRACKING_ENABLED = os.getenv("TRACKING_ENABLED", "1") != "0"
 ROTATE_180 = os.getenv("ROTATE_180", "1") != "0"
 POSE_LOG_PATH = os.getenv("POSE_LOG_PATH", "").strip()
+YOLO_MODEL = os.getenv("YOLO_MODEL", "").strip()
+YOLO_CONF = float(os.getenv("YOLO_CONF", "0.30"))
+YOLO_IOU = float(os.getenv("YOLO_IOU", "0.45"))
+DEFAULT_YOLO_MODEL = BASE / "models" / "aquarium-yolo11n.onnx"
 CAMERA_FOCAL_PX = float(os.getenv("CAMERA_FOCAL_PX", "900"))
 SHRIMP_LENGTH_MM = float(os.getenv("SHRIMP_LENGTH_MM", "20"))
 FISH_LENGTH_MM = float(os.getenv("FISH_LENGTH_MM", "50"))
@@ -52,10 +56,13 @@ SHRIMP_MERGE_GAP = 18.0
 SHRIMP_MERGE_MAX_DIM = 75.0
 PLECO_MIN_AREA = int(os.getenv("PLECO_MIN_AREA", "700"))
 PLECO_MAX_AREA = 15000
-MOTION_MIN_AREA = 24
+MOTION_MIN_AREA = int(os.getenv("MOTION_MIN_AREA", "120"))
+MOTION_MIN_LENGTH = 16.0
 MOTION_MAX_AREA = 30000
 GREEN_MAX_FRAC = 0.45
 
+YOLO_MIN_HITS = 2
+YOLO_MAX_MISSES = 12
 CHROMA_MIN_HITS = 3
 CHROMA_MIN_HITS_NOISY = 5
 CHROMA_MAX_MISSES = 18
@@ -99,7 +106,7 @@ K_OPEN = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 K_SHRIMP_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 K_PLECO_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 K_MOT_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-K_DUCK_DILATE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+K_DUCK_DILATE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 K_FLICKER_DILATE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
 
@@ -216,6 +223,7 @@ state = {
     "frame_seq": 0,
     "detections": [],
     "enabled": TRACKING_ENABLED,
+    "detector": "opencv",
     "warmup": True,
     "error": None,
     "inference_ms": None,
@@ -241,6 +249,7 @@ class Track:
     cy: float
     anchor_x: float
     anchor_y: float
+    yolo_label: str = ""
     id: int = 0
     vx: float = 0.0
     vy: float = 0.0
@@ -278,6 +287,8 @@ class Track:
 
     @property
     def label(self) -> str:
+        if self.source == "yolo" and self.yolo_label:
+            return self.yolo_label
         if self.source == "fish_chroma":
             return "fish"
         if (
@@ -533,6 +544,148 @@ def merge_nearby_shrimp(dets, raw_mask):
     return merged
 
 
+def extract_box_silhouette(frame, bg_u8, x0, y0, x1, y1):
+    fh, fw = frame.shape[:2]
+    ix0, iy0 = max(0, int(x0)), max(0, int(y0))
+    ix1, iy1 = min(fw, int(x1)), min(fh, int(y1))
+    bw, bh = ix1 - ix0, iy1 - iy0
+    if bw < 4 or bh < 4:
+        return np.ones((max(bh, 1), max(bw, 1)), dtype=bool)
+    crop = frame[iy0:iy1, ix0:ix1]
+    if bg_u8 is not None and bg_u8.shape == frame.shape:
+        diff = max_channel_diff(crop, bg_u8[iy0:iy1, ix0:ix1])
+        fg = diff > 18
+        if int(fg.sum()) >= max(8, int(bw * bh * 0.12)):
+            return fg
+    # Stationary fallback: contrast Lab pixels inside the YOLO box against a 2px outer border ring.
+    px0, py0 = max(0, ix0 - 2), max(0, iy0 - 2)
+    px1, py1 = min(fw, ix1 + 2), min(fh, iy1 + 2)
+    pad_lab = cv2.cvtColor(frame[py0:py1, px0:px1], cv2.COLOR_BGR2LAB).astype(np.float32)
+    border = np.ones(pad_lab.shape[:2], dtype=bool)
+    border[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0] = False
+    if border.any():
+        bg_med = np.median(pad_lab[border], axis=0)
+    else:
+        bg_med = np.median(pad_lab.reshape(-1, 3), axis=0)
+    inner = pad_lab[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
+    dist = np.linalg.norm(inner - bg_med, axis=2)
+    thr = max(12.0, float(np.percentile(dist, 55)))
+    fg = dist >= thr
+    if int(fg.sum()) < 6:
+        return np.ones((bh, bw), dtype=bool)
+    return fg
+
+
+class YoloOnnxDetector:
+    def __init__(self, model_path, conf=YOLO_CONF, iou=YOLO_IOU):
+        self.model_path = Path(model_path)
+        self.names = ["shrimp", "fish"]
+        self.img_h, self.img_w = 544, 960
+        self.conf = conf
+        self.iou = iou
+        meta_path = self.model_path.with_suffix(".json")
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text())
+            if "imgsz" in meta and len(meta["imgsz"]) == 2:
+                self.img_h, self.img_w = int(meta["imgsz"][0]), int(meta["imgsz"][1])
+            if "names" in meta:
+                self.names = list(meta["names"])
+            if "YOLO_CONF" not in os.environ and "conf" in meta:
+                self.conf = float(meta["conf"])
+            if "YOLO_IOU" not in os.environ and "iou" in meta:
+                self.iou = float(meta["iou"])
+        self.net = cv2.dnn.readNetFromONNX(str(self.model_path))
+
+    def detect(self, frame, bg_u8):
+        fh, fw = frame.shape[:2]
+        scale = min(self.img_w / float(fw), self.img_h / float(fh))
+        nw, nh = int(round(fw * scale)), int(round(fh * scale))
+        pad_x = (self.img_w - nw) // 2
+        pad_y = (self.img_h - nh) // 2
+        if (nw, nh) != (fw, fh):
+            resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        else:
+            resized = frame
+        if nw != self.img_w or nh != self.img_h:
+            inp = cv2.copyMakeBorder(
+                resized,
+                pad_y,
+                self.img_h - nh - pad_y,
+                pad_x,
+                self.img_w - nw - pad_x,
+                cv2.BORDER_CONSTANT,
+                value=(114, 114, 114),
+            )
+        else:
+            inp = resized
+        blob = cv2.dnn.blobFromImage(inp, 1.0 / 255.0, (self.img_w, self.img_h), swapRB=True, crop=False)
+        self.net.setInput(blob)
+        raw = self.net.forward()
+        preds = raw[0].T if raw.ndim == 3 else raw.T
+        if preds.shape[1] < 5:
+            return []
+        cls_scores = preds[:, 4:]
+        cls_ids = np.argmax(cls_scores, axis=1)
+        confs = cls_scores[np.arange(len(preds)), cls_ids]
+        keep = confs >= self.conf
+        if not np.any(keep):
+            return []
+
+        preds = preds[keep]
+        cls_ids = cls_ids[keep]
+        confs = confs[keep]
+        inv = 1.0 / scale
+        cx = (preds[:, 0] - pad_x) * inv
+        cy = (preds[:, 1] - pad_y) * inv
+        bw = preds[:, 2] * inv
+        bh = preds[:, 3] * inv
+        boxes_xywh = np.column_stack((cx - bw * 0.5, cy - bh * 0.5, bw, bh)).tolist()
+        indices = cv2.dnn.NMSBoxes(boxes_xywh, confs.tolist(), self.conf, self.iou)
+        if len(indices) == 0:
+            return []
+
+        dets = []
+        for idx in np.asarray(indices).reshape(-1):
+            bx, by, w, h = boxes_xywh[idx]
+            x0 = max(0.0, min(float(fw - 1), bx))
+            y0 = max(0.0, min(float(fh - 1), by))
+            x1 = max(x0 + 2.0, min(float(fw), bx + w))
+            y1 = max(y0 + 2.0, min(float(fh), by + h))
+            cid = int(cls_ids[idx])
+            label = self.names[cid] if cid < len(self.names) else "shrimp"
+            if label not in COLORS:
+                continue
+            sil = extract_box_silhouette(frame, bg_u8, x0, y0, x1, y1)
+            dets.append(
+                {
+                    "source": "yolo",
+                    "yolo_label": label,
+                    "box": np.array([x0, y0, x1, y1], dtype=np.float32),
+                    "cx": float((x0 + x1) * 0.5),
+                    "cy": float((y0 + y1) * 0.5),
+                    "area": float((x1 - x0) * (y1 - y0)),
+                    "score": float(confs[idx]),
+                    "green": 0.0,
+                    "red_frac": 0.0,
+                    "blue_frac": 0.0,
+                    "yellow_frac": 0.0,
+                    "shape": silhouette_pca(sil, x1 - x0, y1 - y0),
+                }
+            )
+        return dets
+
+
+def resolve_yolo_model():
+    if YOLO_MODEL:
+        path = Path(YOLO_MODEL).expanduser()
+        if not path.is_absolute():
+            path = BASE / path
+        if not path.is_file():
+            raise FileNotFoundError(f"YOLO_MODEL not found: {path}")
+        return path
+    return DEFAULT_YOLO_MODEL if DEFAULT_YOLO_MODEL.is_file() else None
+
+
 def suppress_mirror_fish(dets):
     if len(dets) <= 1:
         return dets
@@ -559,8 +712,13 @@ def suppress_mirror_fish(dets):
 
 
 class AquariumTracker:
-    def __init__(self):
+    def __init__(self, yolo_detector=None):
+        self.yolo = yolo_detector
         self.reset()
+
+    @property
+    def detector_name(self):
+        return "yolo" if self.yolo is not None else "opencv"
 
     def reset(self):
         self.bg_bgr = None
@@ -578,6 +736,8 @@ class AquariumTracker:
 
     @property
     def warming_up(self):
+        if self.yolo is not None:
+            return False
         return self.frame_count < WARMUP_FRAMES
 
     def _detect_warm(self, hsv, lab, temporal_noisy, act_field, duck_halo):
@@ -671,7 +831,6 @@ class AquariumTracker:
             & (a_u8 >= (138 if noisy else 133))
             & (ad_tight >= thr_t)
             & (warm_fish_mask == 0)
-            & (~duck_halo)
         ).astype(np.uint8)
         sm = cv2.morphologyEx(shrimp_raw, cv2.MORPH_OPEN, K_OPEN)
         closed = cv2.morphologyEx(sm, cv2.MORPH_CLOSE, K_SHRIMP_CLOSE)
@@ -853,6 +1012,9 @@ class AquariumTracker:
             # Fit PCA to unclosed fg_open pixels when available so 7x7 close does not fatten shrimp width.
             sub_tight = sub & (fg_open[y : y + bh, x : x + bw] > 0)
             shape_mask = sub_tight if int(sub_tight.sum()) >= 6 else sub
+            shape = silhouette_pca(shape_mask, bw, bh)
+            if shape[0] < MOTION_MIN_LENGTH:
+                continue
             dets.append(
                 {
                     "source": "motion",
@@ -865,7 +1027,7 @@ class AquariumTracker:
                     "red_frac": 0.0,
                     "blue_frac": b_frac,
                     "yellow_frac": y_frac,
-                    "shape": silhouette_pca(shape_mask, bw, bh),
+                    "shape": shape,
                 }
             )
         return dets, act_field
@@ -873,28 +1035,40 @@ class AquariumTracker:
     def update(self, frame, dt=0.05):
         self.frame_count += 1
         frame_h, frame_w = frame.shape[:2]
-        temporal_noisy = self.noise_ema is not None and self.noise_ema > HIGH_ISO_NOISE
-        ksize = (5, 5) if temporal_noisy else (3, 3)
-        blur = cv2.GaussianBlur(frame, ksize, 0)
-        hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
-        lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
+        if self.yolo is not None:
+            if self.bg_bgr is None or self.bg_bgr.shape != frame.shape:
+                self.bg_bgr = frame.astype(np.float32)
+            else:
+                cv2.accumulateWeighted(frame, self.bg_bgr, 0.01)
+            bg_u8 = cv2.convertScaleAbs(self.bg_bgr)
+            dets = self.yolo.detect(frame, bg_u8)
+            noisy = False
+        else:
+            temporal_noisy = self.noise_ema is not None and self.noise_ema > HIGH_ISO_NOISE
+            ksize = (5, 5) if temporal_noisy else (3, 3)
+            blur = cv2.GaussianBlur(frame, ksize, 0)
+            hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+            lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
 
-        hue, sat, val = cv2.split(hsv)
-        v_diff_curr = cv2.subtract(val, local_blur(val, 4, 6))
-        duck_white = ((val >= 185) & (sat <= 120) & (v_diff_curr >= 30)) | (
-            (val >= 225) & (hue >= 25) & (v_diff_curr >= 20)
-        )
-        duck_halo = cv2.dilate(duck_white.astype(np.uint8), K_DUCK_DILATE) > 0
+            hue, sat, val = cv2.split(hsv)
+            v_diff_curr = cv2.subtract(val, local_blur(val, 4, 6))
+            duck_raw = (
+                ((val >= 185) & (sat <= 120) & (v_diff_curr >= 30))
+                | ((val >= 225) & (hue >= 25) & (v_diff_curr >= 20))
+            ).astype(np.uint8)
+            # Filter tiny <=2px white threads on the sponge filter so duck_white targets floating fronds.
+            duck_white = cv2.morphologyEx(duck_raw, cv2.MORPH_OPEN, K_OPEN) > 0
+            duck_halo = cv2.dilate(duck_white.astype(np.uint8), K_DUCK_DILATE) > 0
 
-        act_field = self._last_act_field if self.frame_count > WARMUP_FRAMES else None
-        fish_dets, shrimp_dets, warm_mask, noisy = self._detect_warm(
-            hsv, lab, temporal_noisy, act_field, duck_halo
-        )
-        chroma_dets = fish_dets + shrimp_dets
-        mot_dets, _ = self._detect_motion(
-            blur, hsv, lab, warm_mask, chroma_dets, duck_white
-        )
-        dets = chroma_dets + mot_dets
+            act_field = self._last_act_field if self.frame_count > WARMUP_FRAMES else None
+            fish_dets, shrimp_dets, warm_mask, noisy = self._detect_warm(
+                hsv, lab, temporal_noisy, act_field, duck_halo
+            )
+            chroma_dets = fish_dets + shrimp_dets
+            mot_dets, _ = self._detect_motion(
+                blur, hsv, lab, warm_mask, chroma_dets, duck_white
+            )
+            dets = chroma_dets + mot_dets
 
         min_chroma_hits = CHROMA_MIN_HITS_NOISY if noisy else CHROMA_MIN_HITS
         matched_t, matched_d = set(), set()
@@ -906,6 +1080,14 @@ class AquariumTracker:
                 py = track.cy + track.vy
                 mot_gate = MAX_MATCH_DIST_MOTION * (1.3 if track.confirmed else 1.0)
                 for di, det in enumerate(dets):
+                    if (
+                        track.source == "yolo"
+                        and det["source"] == "yolo"
+                        and track.yolo_label
+                        and det.get("yolo_label")
+                        and track.yolo_label != det["yolo_label"]
+                    ):
+                        continue
                     dist = float(np.hypot(px - det["cx"], py - det["cy"]))
                     if track.source != det["source"]:
                         if "fish_chroma" in (track.source, det["source"]):
@@ -913,7 +1095,7 @@ class AquariumTracker:
                         if dist > 26.0:
                             continue
                         dist += 12.0
-                    gate = MAX_MATCH_DIST_CHROMA if track.source != "motion" else mot_gate
+                    gate = mot_gate if track.source in ("motion", "yolo") else MAX_MATCH_DIST_CHROMA
                     if dist <= gate:
                         cost[ti, di] = dist
             rows, cols = linear_sum_assignment(cost)
@@ -938,6 +1120,8 @@ class AquariumTracker:
                 track.area_ema = 0.7 * track.area_ema + 0.3 * det["area"]
                 if det["source"] != "motion":
                     track.source = det["source"]
+                if det.get("yolo_label"):
+                    track.yolo_label = det["yolo_label"]
                 track.red_ema = 0.7 * track.red_ema + 0.3 * det["red_frac"]
                 track.blue_ema = 0.7 * track.blue_ema + 0.3 * det["blue_frac"]
                 track.yellow_ema = 0.7 * track.yellow_ema + 0.3 * det["yellow_frac"]
@@ -947,12 +1131,17 @@ class AquariumTracker:
                 update_track_pose(track, det, dt, frame_w, frame_h)
                 track.trail.append((int(round(track.cx)), int(round(track.cy))))
                 if not track.confirmed:
-                    if track.source != "motion" and track.hits >= min_chroma_hits:
+                    if track.source == "yolo" and track.hits >= YOLO_MIN_HITS:
+                        track.confirmed = True
+                        track.id = self.next_id
+                        self.next_id += 1
+                    elif track.source not in ("motion", "yolo") and track.hits >= min_chroma_hits:
                         track.confirmed = True
                         track.id = self.next_id
                         self.next_id += 1
                     elif (
-                        track.hits >= MOTION_MIN_HITS
+                        track.source == "motion"
+                        and track.hits >= MOTION_MIN_HITS
                         and track.max_disp >= MOTION_MIN_DISP
                         and (track.max_disp / max(track.path_len, 1.0))
                         >= MOTION_MIN_STRAIGHTNESS
@@ -972,7 +1161,12 @@ class AquariumTracker:
                 track.box = track.box + np.array(
                     [track.vx, track.vy, track.vx, track.vy], dtype=np.float32
                 )
-            max_misses = CHROMA_MAX_MISSES if track.source != "motion" else MOTION_MAX_MISSES
+            if track.source == "yolo":
+                max_misses = YOLO_MAX_MISSES
+            elif track.source == "motion":
+                max_misses = MOTION_MAX_MISSES
+            else:
+                max_misses = CHROMA_MAX_MISSES
             if track.misses <= max_misses:
                 survivors.append(track)
         self.tracks = survivors
@@ -982,6 +1176,7 @@ class AquariumTracker:
                 continue
             track = Track(
                 source=det["source"],
+                yolo_label=det.get("yolo_label", ""),
                 box=det["box"],
                 cx=det["cx"],
                 cy=det["cy"],
@@ -1062,7 +1257,18 @@ def capture_loop():
 
 
 def tracker_worker():
-    tracker = AquariumTracker()
+    yolo_detector = None
+    try:
+        model_path = resolve_yolo_model()
+        if model_path is not None:
+            yolo_detector = YoloOnnxDetector(model_path)
+    except Exception as exc:
+        with state_lock:
+            state["error"] = f"YOLO load failed: {exc}"
+    tracker = AquariumTracker(yolo_detector=yolo_detector)
+    with state_lock:
+        state["detector"] = tracker.detector_name
+        state["warmup"] = tracker.warming_up
     last_seq = -1
     last_ts = None
     ms_ema = None
@@ -1257,6 +1463,7 @@ def status():
             "model_ready": True,
             "model_loading": False,
             "enabled": state["enabled"],
+            "detector": state["detector"],
             "warmup": state["warmup"],
             "recording": rec_path is not None,
             "recording_path": rec_path,
