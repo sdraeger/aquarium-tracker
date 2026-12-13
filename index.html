@@ -7,11 +7,11 @@
   <main style="max-width:1000px;margin:0 auto;padding:16px">
     <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:12px">
       <label style="display:flex;align-items:center;gap:8px;font-size:18px">
-        <input id="segmentation" type="checkbox" style="width:20px;height:20px">
+        <input id="segmentation" type="checkbox" autocomplete="off" disabled style="width:20px;height:20px">
         Tracking
       </label>
       <label style="display:flex;align-items:center;gap:8px;font-size:16px">
-        <input id="recording" type="checkbox" style="width:18px;height:18px">
+        <input id="recording" type="checkbox" autocomplete="off" disabled style="width:18px;height:18px">
         Log poses
       </label>
       <span id="status">Connecting…</span>
@@ -61,30 +61,56 @@
       svg.innerHTML = out;
     }
 
+    let synced = false;
+    let pendingToggle = false;
+
     checkbox.addEventListener('change', async () => {
-      await fetch('/api/segmentation', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({enabled: checkbox.checked})
-      });
+      if (!synced) return;
+      pendingToggle = true;
+      checkbox.disabled = true;
+      try {
+        await fetch('/api/segmentation', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({enabled: checkbox.checked})
+        });
+      } finally {
+        pendingToggle = false;
+        checkbox.disabled = false;
+        refresh();
+      }
     });
 
     recording.addEventListener('change', async () => {
-      await fetch('/api/recording', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({enabled: recording.checked})
-      });
+      if (!synced) return;
+      pendingToggle = true;
+      recording.disabled = true;
+      try {
+        await fetch('/api/recording', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({enabled: recording.checked})
+        });
+      } finally {
+        pendingToggle = false;
+        recording.disabled = false;
+        refresh();
+      }
     });
 
     async function refresh() {
       try {
         const [data, an] = await Promise.all([
-          fetch('/api/status').then(r => r.json()),
-          fetch('/api/analytics').then(r => r.json()),
+          fetch('/api/status', {cache: 'no-store'}).then(r => r.json()),
+          fetch('/api/analytics', {cache: 'no-store'}).then(r => r.json()),
         ]);
-        checkbox.checked = data.enabled;
-        recording.checked = Boolean(data.recording);
+        if (!pendingToggle) {
+          checkbox.checked = Boolean(data.enabled);
+          recording.checked = Boolean(data.recording);
+          checkbox.disabled = false;
+          recording.disabled = false;
+          synced = true;
+        }
         let text;
         const engine = data.detector === 'yolo' ? 'YOLO11n' : 'OpenCV tracker';
         if (data.error) {
@@ -99,7 +125,8 @@
           text = `${engine} · waiting for frame…`;
         }
         if (data.recording) {
-          text += ` · logging (${data.recording_rows} rows)`;
+          const fmt = data.recording_format === 'sqlite' ? 'SQLite' : (data.recording_format || 'log');
+          text += ` · logging ${fmt} (${data.recording_rows} rows)`;
         }
         status.textContent = text;
         const entries = Object.entries(data.counts || {});
@@ -123,6 +150,7 @@
       }
     }
 
+    window.addEventListener('pageshow', refresh);
     refresh();
     setInterval(refresh, 1000);
   </script>

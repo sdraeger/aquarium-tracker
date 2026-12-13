@@ -7,6 +7,8 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
+import sqlite3
 import threading
 import time
 
@@ -26,8 +28,11 @@ FRAME_SIZE = (1280, 720)
 COLORS = {"shrimp": (0, 0, 255), "fish": (255, 160, 0)}
 
 TRACKING_ENABLED = os.getenv("TRACKING_ENABLED", "1") != "0"
+POSE_LOGGING_ENABLED = os.getenv("POSE_LOGGING_ENABLED", "1") != "0"
 ROTATE_180 = os.getenv("ROTATE_180", "1") != "0"
 POSE_LOG_PATH = os.getenv("POSE_LOG_PATH", "").strip()
+ANALYTICS_LOG_INTERVAL_S = float(os.getenv("ANALYTICS_LOG_INTERVAL_S", "5"))
+DB_FLUSH_INTERVAL_S = float(os.getenv("DB_FLUSH_INTERVAL_S", "1.0"))
 YOLO_MODEL = os.getenv("YOLO_MODEL", "").strip()
 YOLO_CONF = float(os.getenv("YOLO_CONF", "0.30"))
 YOLO_IOU = float(os.getenv("YOLO_IOU", "0.45"))
@@ -37,6 +42,7 @@ SHRIMP_LENGTH_MM = float(os.getenv("SHRIMP_LENGTH_MM", "20"))
 FISH_LENGTH_MM = float(os.getenv("FISH_LENGTH_MM", "50"))
 SHRIMP_ASPECT_RATIO = float(os.getenv("SHRIMP_ASPECT_RATIO", "3.2"))
 RECORDINGS_DIR = BASE / "recordings"
+DEFAULT_POSE_DB = RECORDINGS_DIR / "aquarium.db"
 
 WARMUP_FRAMES = 20
 BG_ALPHA = 0.005
@@ -85,6 +91,11 @@ POSE_CSV_FIELDS = (
     "frame_seq",
     "id",
     "label",
+    "score",
+    "x0",
+    "y0",
+    "x1",
+    "y1",
     "cx",
     "cy",
     "x_mm",
@@ -94,15 +105,218 @@ POSE_CSV_FIELDS = (
     "vy_mm_s",
     "vz_mm_s",
     "speed_px",
+    "speed_px_s",
+    "speed_mm_s",
     "yaw_deg",
     "pitch_deg",
     "yaw_rate_dps",
     "slip_deg",
+    "dir_x",
+    "dir_y",
+    "dir_z",
     "length_px",
     "width_px",
     "bend",
-    "score",
+    "mode",
+    "travel_deg",
+    "travel_cardinal",
+    "heading_cardinal",
+    "net_disp_px",
+    "path_len_px",
+    "straightness",
+    "green",
 )
+
+SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_ts REAL NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_ts REAL NOT NULL,
+    detector TEXT NOT NULL,
+    model_path TEXT,
+    frame_w INTEGER NOT NULL,
+    frame_h INTEGER NOT NULL,
+    rotate_180 INTEGER NOT NULL,
+    camera_focal_px REAL NOT NULL,
+    shrimp_length_mm REAL NOT NULL,
+    fish_length_mm REAL NOT NULL,
+    shrimp_aspect_ratio REAL NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS track_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    frame_seq INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    score REAL NOT NULL,
+    x0 REAL NOT NULL,
+    y0 REAL NOT NULL,
+    x1 REAL NOT NULL,
+    y1 REAL NOT NULL,
+    cx REAL NOT NULL,
+    cy REAL NOT NULL,
+    x_mm REAL NOT NULL,
+    y_mm REAL NOT NULL,
+    z_mm REAL NOT NULL,
+    vx_mm_s REAL NOT NULL,
+    vy_mm_s REAL NOT NULL,
+    vz_mm_s REAL NOT NULL,
+    speed_px REAL NOT NULL,
+    speed_px_s REAL NOT NULL,
+    speed_mm_s REAL NOT NULL,
+    yaw_deg REAL NOT NULL,
+    pitch_deg REAL NOT NULL,
+    yaw_rate_dps REAL NOT NULL,
+    slip_deg REAL NOT NULL,
+    dir_x REAL NOT NULL,
+    dir_y REAL NOT NULL,
+    dir_z REAL NOT NULL,
+    length_px REAL NOT NULL,
+    width_px REAL NOT NULL,
+    bend REAL NOT NULL,
+    mode TEXT NOT NULL,
+    travel_deg REAL NOT NULL,
+    travel_cardinal TEXT NOT NULL,
+    heading_cardinal TEXT NOT NULL,
+    net_disp_px REAL NOT NULL,
+    path_len_px REAL NOT NULL,
+    straightness REAL NOT NULL,
+    green REAL NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS analytics_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    detector TEXT NOT NULL,
+    inference_ms REAL,
+    inference_fps REAL,
+    window_s REAL NOT NULL,
+    active_total INTEGER NOT NULL,
+    active_moving INTEGER NOT NULL,
+    active_stationary INTEGER NOT NULL,
+    active_crawling INTEGER NOT NULL,
+    active_swimming INTEGER NOT NULL,
+    active_tail_flip INTEGER NOT NULL,
+    active_mean_speed_mm_s REAL NOT NULL,
+    active_max_speed_mm_s REAL NOT NULL,
+    win_samples INTEGER NOT NULL,
+    win_moving_samples INTEGER NOT NULL,
+    win_stationary INTEGER NOT NULL,
+    win_crawling INTEGER NOT NULL,
+    win_swimming INTEGER NOT NULL,
+    win_tail_flip INTEGER NOT NULL,
+    win_mean_speed_px_s REAL NOT NULL,
+    win_max_speed_px_s REAL NOT NULL,
+    win_mean_speed_mm_s REAL NOT NULL,
+    win_max_speed_mm_s REAL NOT NULL,
+    win_mean_vz_mm_s REAL NOT NULL,
+    dom_heading_deg REAL,
+    dom_heading_cardinal TEXT,
+    heading_coherence REAL NOT NULL,
+    dom_travel_deg REAL,
+    dom_travel_cardinal TEXT,
+    travel_coherence REAL NOT NULL,
+    mean_straightness REAL NOT NULL,
+    mean_abs_yaw_rate_dps REAL NOT NULL,
+    tail_flips INTEGER NOT NULL,
+    heading_rose_json TEXT NOT NULL,
+    travel_rose_json TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_track_samples_ts ON track_samples(ts);
+CREATE INDEX IF NOT EXISTS idx_track_samples_session_track_ts ON track_samples(session_id, track_id, ts);
+CREATE INDEX IF NOT EXISTS idx_track_samples_mode_ts ON track_samples(mode, ts);
+CREATE INDEX IF NOT EXISTS idx_analytics_ts ON analytics_snapshots(ts);
+"""
+
+INSERT_TRACK_SQL = """
+INSERT INTO track_samples (
+    session_id, ts, frame_seq, track_id, label, score,
+    x0, y0, x1, y1, cx, cy,
+    x_mm, y_mm, z_mm, vx_mm_s, vy_mm_s, vz_mm_s,
+    speed_px, speed_px_s, speed_mm_s,
+    yaw_deg, pitch_deg, yaw_rate_dps, slip_deg,
+    dir_x, dir_y, dir_z, length_px, width_px, bend,
+    mode, travel_deg, travel_cardinal, heading_cardinal,
+    net_disp_px, path_len_px, straightness, green
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+"""
+
+INSERT_ANALYTICS_SQL = """
+INSERT INTO analytics_snapshots (
+    session_id, ts, detector, inference_ms, inference_fps, window_s,
+    active_total, active_moving, active_stationary,
+    active_crawling, active_swimming, active_tail_flip,
+    active_mean_speed_mm_s, active_max_speed_mm_s,
+    win_samples, win_moving_samples,
+    win_stationary, win_crawling, win_swimming, win_tail_flip,
+    win_mean_speed_px_s, win_max_speed_px_s,
+    win_mean_speed_mm_s, win_max_speed_mm_s, win_mean_vz_mm_s,
+    dom_heading_deg, dom_heading_cardinal, heading_coherence,
+    dom_travel_deg, dom_travel_cardinal, travel_coherence,
+    mean_straightness, mean_abs_yaw_rate_dps, tail_flips,
+    heading_rose_json, travel_rose_json
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+"""
+
+
+def _open_sqlite(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=-32000")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(SQLITE_SCHEMA)
+    return conn
+
+
+def _settings_db_path():
+    if POSE_LOG_PATH:
+        p = Path(POSE_LOG_PATH).expanduser()
+        if not p.is_absolute():
+            p = BASE / p
+        if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            return p
+    return DEFAULT_POSE_DB
+
+
+def load_server_settings():
+    db_path = _settings_db_path()
+    try:
+        conn = _open_sqlite(db_path)
+        try:
+            rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+    return rows
+
+
+def save_server_setting(key, value):
+    db_path = _settings_db_path()
+    try:
+        conn = _open_sqlite(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_ts) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ts=excluded.updated_ts",
+                (key, str(value), time.time()),
+            )
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
 K_OPEN = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 K_SHRIMP_CLOSE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -117,55 +331,238 @@ class TrajectoryLogger:
         self._fh = None
         self._writer = None
         self._mode = None
+        self._queue = None
+        self._thread = None
+        self._stop_event = None
+        self._session_id = None
         self.path = None
         self.rows = 0
+        self.analytics_rows = 0
+        self.dropped = 0
 
-    def start(self, path_str=None, allow_outside=False):
-        self.stop()
+    def _resolve_target(self, path_str=None, allow_outside=False):
         if path_str:
             if allow_outside:
                 target = Path(path_str).expanduser()
                 if not target.is_absolute():
                     target = BASE / target
-            else:
-                # Restrict HTTP-provided log paths to RECORDINGS_DIR since the service may run on LAN.
-                rel = Path(path_str)
-                if rel.is_absolute() or ".." in rel.parts:
-                    raise ValueError("Recording path must be a relative path inside recordings/")
-                target = (RECORDINGS_DIR / rel).resolve()
-                if RECORDINGS_DIR.resolve() not in target.parents:
-                    raise ValueError("Recording path must stay inside recordings/")
-        else:
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            target = RECORDINGS_DIR / f"tracks-{stamp}.csv"
+                return target
+            # Restrict HTTP-provided log paths to RECORDINGS_DIR since the service may run on LAN.
+            rel = Path(path_str)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError("Recording path must be a relative path inside recordings/")
+            target = (RECORDINGS_DIR / rel).resolve()
+            if RECORDINGS_DIR.resolve() not in target.parents:
+                raise ValueError("Recording path must stay inside recordings/")
+            return target
+        if POSE_LOG_PATH:
+            p = Path(POSE_LOG_PATH).expanduser()
+            return p if p.is_absolute() else (BASE / p)
+        return DEFAULT_POSE_DB
+
+    def start(self, path_str=None, allow_outside=False, detector="opencv", model_path=None):
+        target = self._resolve_target(path_str, allow_outside=allow_outside)
+        if self.path == str(target) and self._mode is not None:
+            return self.path
+        self.stop()
         target.parent.mkdir(parents=True, exist_ok=True)
-        is_csv = target.suffix.lower() == ".csv"
-        new_file = not target.exists() or target.stat().st_size == 0
-        self._fh = target.open("a", newline="")
-        self._mode = "csv" if is_csv else "jsonl"
-        if is_csv:
-            self._writer = csv.DictWriter(self._fh, fieldnames=POSE_CSV_FIELDS)
-            if new_file:
-                self._writer.writeheader()
-        else:
-            self._writer = None
-        self.path = str(target)
+        suffix = target.suffix.lower()
         self.rows = 0
+        self.analytics_rows = 0
+        self.dropped = 0
+
+        if suffix in (".csv", ".jsonl"):
+            new_file = not target.exists() or target.stat().st_size == 0
+            self._fh = target.open("a", newline="")
+            self._mode = "csv" if suffix == ".csv" else "jsonl"
+            if self._mode == "csv":
+                self._writer = csv.DictWriter(self._fh, fieldnames=POSE_CSV_FIELDS)
+                if new_file:
+                    self._writer.writeheader()
+            else:
+                self._writer = None
+            self.path = str(target)
+            return self.path
+
+        conn = _open_sqlite(target)
+        cur = conn.execute(
+            "INSERT INTO sessions (started_ts, detector, model_path, frame_w, frame_h, "
+            "rotate_180, camera_focal_px, shrimp_length_mm, fish_length_mm, shrimp_aspect_ratio) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                time.time(),
+                detector,
+                str(model_path) if model_path else None,
+                FRAME_SIZE[0],
+                FRAME_SIZE[1],
+                1 if ROTATE_180 else 0,
+                CAMERA_FOCAL_PX,
+                SHRIMP_LENGTH_MM,
+                FISH_LENGTH_MM,
+                SHRIMP_ASPECT_RATIO,
+            ),
+        )
+        session_id = cur.lastrowid
+        conn.close()
+
+        self._mode = "sqlite"
+        self._session_id = session_id
+        self._queue = queue.Queue(maxsize=20000)
+        self._stop_event = threading.Event()
+        self.path = str(target)
+        self._thread = threading.Thread(
+            target=self._sqlite_writer_loop,
+            args=(target, self._queue, self._stop_event),
+            daemon=True,
+        )
+        self._thread.start()
         return self.path
 
-    def write(self, ts, frame_seq, detections):
-        if self._fh is None or not detections:
+    def update_session_meta(self, detector, model_path=None):
+        if self._mode != "sqlite" or self._queue is None or self._session_id is None:
             return
+        try:
+            self._queue.put_nowait(("session_meta", (detector, str(model_path) if model_path else None, self._session_id)))
+        except queue.Full:
+            pass
+
+    def _sqlite_writer_loop(self, db_path, q, stop_event):
+        conn = _open_sqlite(db_path)
+        track_batch = []
+        analytics_batch = []
+        meta_updates = []
+        last_flush = time.perf_counter()
+
+        def flush():
+            nonlocal last_flush
+            if not track_batch and not analytics_batch and not meta_updates:
+                last_flush = time.perf_counter()
+                return
+            conn.execute("BEGIN")
+            if meta_updates:
+                conn.executemany(
+                    "UPDATE sessions SET detector=?, model_path=? WHERE id=?",
+                    meta_updates,
+                )
+                meta_updates.clear()
+            if track_batch:
+                conn.executemany(INSERT_TRACK_SQL, track_batch)
+                track_batch.clear()
+            if analytics_batch:
+                conn.executemany(INSERT_ANALYTICS_SQL, analytics_batch)
+                analytics_batch.clear()
+            conn.execute("COMMIT")
+            last_flush = time.perf_counter()
+
+        try:
+            while True:
+                try:
+                    item = q.get(timeout=0.25)
+                except queue.Empty:
+                    if track_batch or analytics_batch or meta_updates:
+                        if (time.perf_counter() - last_flush) >= DB_FLUSH_INTERVAL_S:
+                            flush()
+                    if stop_event.is_set() and q.empty():
+                        break
+                    continue
+                if item is None:
+                    break
+                kind, payload = item
+                if kind == "tracks":
+                    track_batch.extend(payload)
+                elif kind == "analytics":
+                    analytics_batch.append(payload)
+                elif kind == "session_meta":
+                    meta_updates.append(payload)
+                if len(track_batch) >= 500 or (time.perf_counter() - last_flush) >= DB_FLUSH_INTERVAL_S:
+                    flush()
+            flush()
+            conn.execute("PRAGMA optimize")
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            conn.close()
+
+    def write(self, ts, frame_seq, detections):
+        if self._mode is None or not detections:
+            return
+        ts_r = round(ts, 4)
+        if self._mode == "sqlite":
+            sid = self._session_id
+            batch = []
+            for det in detections:
+                pose = det["pose"]
+                motion = det.get("motion") or {}
+                box = det["box"]
+                x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                d3 = pose["dir_3d"]
+                batch.append(
+                    (
+                        sid,
+                        ts_r,
+                        int(frame_seq),
+                        int(det["id"]),
+                        det["label"],
+                        round(float(det["score"]), 3),
+                        round(x0, 2),
+                        round(y0, 2),
+                        round(x1, 2),
+                        round(y1, 2),
+                        round((x0 + x1) * 0.5, 2),
+                        round((y0 + y1) * 0.5, 2),
+                        pose["x_mm"],
+                        pose["y_mm"],
+                        pose["z_mm"],
+                        pose["vx_mm_s"],
+                        pose["vy_mm_s"],
+                        pose["vz_mm_s"],
+                        det["speed"],
+                        motion.get("speed_px_s", 0.0),
+                        motion.get("speed_mm_s", 0.0),
+                        pose["yaw_deg"],
+                        pose["pitch_deg"],
+                        pose["yaw_rate_dps"],
+                        pose["slip_deg"],
+                        d3[0],
+                        d3[1],
+                        d3[2],
+                        pose["length_px"],
+                        pose["width_px"],
+                        pose["bend"],
+                        motion.get("mode", "stationary"),
+                        motion.get("travel_deg", pose["yaw_deg"]),
+                        motion.get("travel_cardinal", "E"),
+                        motion.get("heading_cardinal", "E"),
+                        motion.get("net_disp_px", 0.0),
+                        motion.get("path_len_px", 0.0),
+                        motion.get("straightness", 0.0),
+                        round(float(det.get("green", 0.0)), 3),
+                    )
+                )
+            try:
+                self._queue.put_nowait(("tracks", batch))
+                self.rows += len(batch)
+            except queue.Full:
+                self.dropped += len(batch)
+            return
+
         for det in detections:
             pose = det["pose"]
+            motion = det.get("motion") or {}
             box = det["box"]
+            x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            d3 = pose["dir_3d"]
             row = {
-                "ts": round(ts, 4),
+                "ts": ts_r,
                 "frame_seq": frame_seq,
                 "id": det["id"],
                 "label": det["label"],
-                "cx": round(float((box[0] + box[2]) * 0.5), 2),
-                "cy": round(float((box[1] + box[3]) * 0.5), 2),
+                "score": round(float(det["score"]), 3),
+                "x0": round(x0, 2),
+                "y0": round(y0, 2),
+                "x1": round(x1, 2),
+                "y1": round(y1, 2),
+                "cx": round((x0 + x1) * 0.5, 2),
+                "cy": round((y0 + y1) * 0.5, 2),
                 "x_mm": pose["x_mm"],
                 "y_mm": pose["y_mm"],
                 "z_mm": pose["z_mm"],
@@ -173,14 +570,26 @@ class TrajectoryLogger:
                 "vy_mm_s": pose["vy_mm_s"],
                 "vz_mm_s": pose["vz_mm_s"],
                 "speed_px": det["speed"],
+                "speed_px_s": motion.get("speed_px_s", 0.0),
+                "speed_mm_s": motion.get("speed_mm_s", 0.0),
                 "yaw_deg": pose["yaw_deg"],
                 "pitch_deg": pose["pitch_deg"],
                 "yaw_rate_dps": pose["yaw_rate_dps"],
                 "slip_deg": pose["slip_deg"],
+                "dir_x": d3[0],
+                "dir_y": d3[1],
+                "dir_z": d3[2],
                 "length_px": pose["length_px"],
                 "width_px": pose["width_px"],
                 "bend": pose["bend"],
-                "score": round(det["score"], 3),
+                "mode": motion.get("mode", "stationary"),
+                "travel_deg": motion.get("travel_deg", pose["yaw_deg"]),
+                "travel_cardinal": motion.get("travel_cardinal", "E"),
+                "heading_cardinal": motion.get("heading_cardinal", "E"),
+                "net_disp_px": motion.get("net_disp_px", 0.0),
+                "path_len_px": motion.get("path_len_px", 0.0),
+                "straightness": motion.get("straightness", 0.0),
+                "green": round(float(det.get("green", 0.0)), 3),
             }
             if self._mode == "csv":
                 self._writer.writerow(row)
@@ -190,8 +599,73 @@ class TrajectoryLogger:
         if self.rows % 20 == 0:
             self._fh.flush()
 
+    def write_analytics(self, ts, detector, inference_ms, inference_fps, summary):
+        if self._mode != "sqlite" or self._queue is None or not summary:
+            return
+        a = summary["active"]
+        am = a["modes"]
+        w = summary["window"]
+        wm = w["modes"]
+        row = (
+            self._session_id,
+            round(ts, 3),
+            detector,
+            inference_ms,
+            inference_fps,
+            summary["window_s"],
+            a["total"],
+            a["moving"],
+            a["stationary"],
+            am["crawling"],
+            am["swimming"],
+            am["tail_flip"],
+            a["mean_speed_mm_s"],
+            a["max_speed_mm_s"],
+            w["samples"],
+            w["moving_samples"],
+            wm["stationary"],
+            wm["crawling"],
+            wm["swimming"],
+            wm["tail_flip"],
+            w["mean_speed_px_s"],
+            w["max_speed_px_s"],
+            w["mean_speed_mm_s"],
+            w["max_speed_mm_s"],
+            w["mean_vz_mm_s"],
+            w["dominant_heading_deg"],
+            w["dominant_heading_cardinal"],
+            w["heading_coherence"],
+            w["dominant_travel_deg"],
+            w["dominant_travel_cardinal"],
+            w["travel_coherence"],
+            w["mean_straightness"],
+            w["mean_abs_yaw_rate_dps"],
+            w["tail_flips"],
+            json.dumps(w["heading_rose"], separators=(",", ":")),
+            json.dumps(w["travel_rose"], separators=(",", ":")),
+        )
+        try:
+            self._queue.put_nowait(("analytics", row))
+            self.analytics_rows += 1
+        except queue.Full:
+            self.dropped += 1
+
     def stop(self):
-        if self._fh is not None:
+        if self._mode == "sqlite":
+            if self._stop_event is not None:
+                self._stop_event.set()
+            if self._queue is not None:
+                try:
+                    self._queue.put(None, timeout=1.0)
+                except queue.Full:
+                    pass
+            if self._thread is not None and self._thread.is_alive():
+                self._thread.join(timeout=5.0)
+            self._queue = None
+            self._thread = None
+            self._stop_event = None
+            self._session_id = None
+        elif self._fh is not None:
             self._fh.flush()
             self._fh.close()
         self._fh = None
@@ -206,9 +680,22 @@ log_lock = threading.Lock()
 
 @asynccontextmanager
 async def lifespan(_app):
-    if POSE_LOG_PATH:
+    saved = load_server_settings()
+    tracking_on = (
+        saved["tracking_enabled"] != "0"
+        if "tracking_enabled" in saved
+        else TRACKING_ENABLED
+    )
+    logging_on = (
+        saved["logging_enabled"] != "0"
+        if "logging_enabled" in saved
+        else POSE_LOGGING_ENABLED
+    )
+    with state_lock:
+        state["enabled"] = tracking_on
+    if logging_on:
         with log_lock:
-            pose_logger.start(POSE_LOG_PATH, allow_outside=True)
+            pose_logger.start(POSE_LOG_PATH or None, allow_outside=True)
     start_workers()
     try:
         yield
@@ -1437,6 +1924,7 @@ def capture_loop():
 
 def tracker_worker():
     yolo_detector = None
+    model_path = None
     try:
         model_path = resolve_yolo_model()
         if model_path is not None:
@@ -1446,12 +1934,16 @@ def tracker_worker():
             state["error"] = f"YOLO load failed: {exc}"
     tracker = AquariumTracker(yolo_detector=yolo_detector)
     analyzer = MovementAnalyzer()
+    with log_lock:
+        pose_logger.update_session_meta(tracker.detector_name, model_path)
     with state_lock:
         state["detector"] = tracker.detector_name
+        state["model_path"] = str(model_path) if model_path else None
         state["warmup"] = tracker.warming_up
         state["analytics"] = analyzer.summary([])
     last_seq = -1
     last_ts = None
+    last_analytics_log = 0.0
     ms_ema = None
     while True:
         with frame_cond:
@@ -1485,15 +1977,22 @@ def tracker_worker():
             analytics = analyzer.summary(detections)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             ms_ema = elapsed_ms if ms_ema is None else (0.85 * ms_ema + 0.15 * elapsed_ms)
+            inf_ms = round(ms_ema, 1)
+            inf_fps = round(1000.0 / ms_ema, 1) if ms_ema > 0 else 0.0
             with log_lock:
                 pose_logger.write(wall_ts, seq, detections)
+                if (wall_ts - last_analytics_log) >= ANALYTICS_LOG_INTERVAL_S:
+                    pose_logger.write_analytics(
+                        wall_ts, tracker.detector_name, inf_ms, inf_fps, analytics
+                    )
+                    last_analytics_log = wall_ts
             with state_lock:
                 if state["enabled"]:
                     state["detections"] = detections
                     state["analytics"] = analytics
                     state["warmup"] = tracker.warming_up
-                    state["inference_ms"] = round(ms_ema, 1)
-                    state["fps"] = round(1000.0 / ms_ema, 1) if ms_ema > 0 else 0.0
+                    state["inference_ms"] = inf_ms
+                    state["fps"] = inf_fps
                     state["error"] = None
         except Exception as exc:
             with state_lock:
@@ -1649,6 +2148,9 @@ def status():
     with log_lock:
         rec_path = pose_logger.path
         rec_rows = pose_logger.rows
+        rec_analytics_rows = pose_logger.analytics_rows
+        rec_dropped = pose_logger.dropped
+        rec_format = pose_logger._mode
     with state_lock:
         counts = {}
         for detection in state["detections"]:
@@ -1661,7 +2163,10 @@ def status():
             "warmup": state["warmup"],
             "recording": rec_path is not None,
             "recording_path": rec_path,
+            "recording_format": rec_format,
             "recording_rows": rec_rows,
+            "recording_analytics_rows": rec_analytics_rows,
+            "recording_dropped": rec_dropped,
             "error": state["error"],
             "inference_ms": state["inference_ms"],
             "inference_fps": state["fps"],
@@ -1672,25 +2177,37 @@ def status():
 @app.post("/api/segmentation")
 def segmentation(update: SegmentationUpdate):
     with frame_cond:
-        state["enabled"] = update.enabled
-        state["reset_requested"] = True
-        state["warmup"] = True
-        if not update.enabled:
-            state["detections"] = []
-        frame_cond.notify_all()
+        if state["enabled"] != update.enabled:
+            state["enabled"] = update.enabled
+            state["reset_requested"] = True
+            state["warmup"] = True
+            if not update.enabled:
+                state["detections"] = []
+            frame_cond.notify_all()
+    save_server_setting("tracking_enabled", "1" if update.enabled else "0")
     return {"enabled": update.enabled}
 
 
 @app.post("/api/recording")
 def recording(update: RecordingUpdate):
+    with state_lock:
+        det_name = state["detector"]
+        mpath = state.get("model_path")
     with log_lock:
         if update.enabled:
             try:
-                path = pose_logger.start(update.path, allow_outside=False)
+                path = pose_logger.start(
+                    update.path,
+                    allow_outside=False,
+                    detector=det_name,
+                    model_path=mpath,
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            save_server_setting("logging_enabled", "1")
             return {"recording": True, "path": path}
         pose_logger.stop()
+        save_server_setting("logging_enabled", "0")
         return {"recording": False, "path": None}
 
 
