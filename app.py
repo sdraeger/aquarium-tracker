@@ -35,6 +35,8 @@ ANALYTICS_LOG_INTERVAL_S = float(os.getenv("ANALYTICS_LOG_INTERVAL_S", "5"))
 DB_FLUSH_INTERVAL_S = float(os.getenv("DB_FLUSH_INTERVAL_S", "1.0"))
 YOLO_MODEL = os.getenv("YOLO_MODEL", "").strip()
 YOLO_CONF = float(os.getenv("YOLO_CONF", "0.30"))
+YOLO_INIT_CONF = float(os.getenv("YOLO_INIT_CONF", "0.48"))
+YOLO_KEEP_CONF = float(os.getenv("YOLO_KEEP_CONF", "0.22"))
 YOLO_IOU = float(os.getenv("YOLO_IOU", "0.45"))
 DEFAULT_YOLO_MODEL = BASE / "models" / "aquarium-yolo11n.onnx"
 CAMERA_FOCAL_PX = float(os.getenv("CAMERA_FOCAL_PX", "900"))
@@ -67,8 +69,10 @@ MOTION_MIN_LENGTH = 16.0
 MOTION_MAX_AREA = 30000
 GREEN_MAX_FRAC = 0.45
 
-YOLO_MIN_HITS = 2
-YOLO_MAX_MISSES = 12
+YOLO_MIN_HITS = int(os.getenv("YOLO_MIN_HITS", "5"))
+YOLO_INIT_HIGH_HITS = int(os.getenv("YOLO_INIT_HIGH_HITS", "3"))
+YOLO_MAX_MISSES = int(os.getenv("YOLO_MAX_MISSES", "18"))
+YOLO_UNCONFIRMED_MAX_MISSES = 2
 CHROMA_MIN_HITS = 3
 CHROMA_MIN_HITS_NOISY = 5
 CHROMA_MAX_MISSES = 18
@@ -745,6 +749,7 @@ class Track:
     max_disp: float = 0.0
     path_len: float = 0.0
     hits: int = 1
+    high_hits: int = 1
     misses: int = 0
     score: float = 0.5
     green: float = 0.0
@@ -1261,7 +1266,8 @@ class YoloOnnxDetector:
                 self.iou = float(meta["iou"])
         self.net = cv2.dnn.readNetFromONNX(str(self.model_path))
 
-    def detect(self, frame, bg_u8):
+    def detect(self, frame, bg_u8, conf=None):
+        conf_thr = self.conf if conf is None else float(conf)
         fh, fw = frame.shape[:2]
         scale = min(self.img_w / float(fw), self.img_h / float(fh))
         nw, nh = int(round(fw * scale)), int(round(fh * scale))
@@ -1292,7 +1298,7 @@ class YoloOnnxDetector:
         cls_scores = preds[:, 4:]
         cls_ids = np.argmax(cls_scores, axis=1)
         confs = cls_scores[np.arange(len(preds)), cls_ids]
-        keep = confs >= self.conf
+        keep = confs >= conf_thr
         if not np.any(keep):
             return []
 
@@ -1305,7 +1311,7 @@ class YoloOnnxDetector:
         bw = preds[:, 2] * inv
         bh = preds[:, 3] * inv
         boxes_xywh = np.column_stack((cx - bw * 0.5, cy - bh * 0.5, bw, bh)).tolist()
-        indices = cv2.dnn.NMSBoxes(boxes_xywh, confs.tolist(), self.conf, self.iou)
+        indices = cv2.dnn.NMSBoxes(boxes_xywh, confs.tolist(), conf_thr, self.iou)
         if len(indices) == 0:
             return []
 
@@ -1706,9 +1712,12 @@ class AquariumTracker:
             else:
                 cv2.accumulateWeighted(frame, self.bg_bgr, 0.01)
             bg_u8 = cv2.convertScaleAbs(self.bg_bgr)
-            dets = self.yolo.detect(frame, bg_u8)
+            init_conf = max(self.yolo.conf, YOLO_INIT_CONF)
+            keep_conf = min(self.yolo.conf, YOLO_KEEP_CONF)
+            dets = self.yolo.detect(frame, bg_u8, conf=keep_conf)
             noisy = False
         else:
+            init_conf = YOLO_INIT_CONF
             temporal_noisy = self.noise_ema is not None and self.noise_ema > HIGH_ISO_NOISE
             ksize = (5, 5) if temporal_noisy else (3, 3)
             blur = cv2.GaussianBlur(frame, ksize, 0)
@@ -1753,6 +1762,13 @@ class AquariumTracker:
                         and track.yolo_label != det["yolo_label"]
                     ):
                         continue
+                    if (
+                        track.source == "yolo"
+                        and not track.confirmed
+                        and self.yolo is not None
+                        and det["score"] < self.yolo.conf
+                    ):
+                        continue
                     dist = float(np.hypot(px - det["cx"], py - det["cy"]))
                     if track.source != det["source"]:
                         if "fish_chroma" in (track.source, det["source"]):
@@ -1779,6 +1795,8 @@ class AquariumTracker:
                 track.cx, track.cy = det["cx"], det["cy"]
                 track.box = det["box"]
                 track.hits += 1
+                if det["score"] >= init_conf:
+                    track.high_hits += 1
                 track.misses = 0
                 track.score = det["score"]
                 track.green = det["green"]
@@ -1796,7 +1814,11 @@ class AquariumTracker:
                 update_track_pose(track, det, dt, frame_w, frame_h)
                 track.trail.append((int(round(track.cx)), int(round(track.cy))))
                 if not track.confirmed:
-                    if track.source == "yolo" and track.hits >= YOLO_MIN_HITS:
+                    if (
+                        track.source == "yolo"
+                        and track.hits >= YOLO_MIN_HITS
+                        and track.high_hits >= YOLO_INIT_HIGH_HITS
+                    ):
                         track.confirmed = True
                         track.id = self.next_id
                         self.next_id += 1
@@ -1827,7 +1849,7 @@ class AquariumTracker:
                     [track.vx, track.vy, track.vx, track.vy], dtype=np.float32
                 )
             if track.source == "yolo":
-                max_misses = YOLO_MAX_MISSES
+                max_misses = YOLO_MAX_MISSES if track.confirmed else YOLO_UNCONFIRMED_MAX_MISSES
             elif track.source == "motion":
                 max_misses = MOTION_MAX_MISSES
             else:
@@ -1838,6 +1860,8 @@ class AquariumTracker:
 
         for di, det in enumerate(dets):
             if di in matched_d:
+                continue
+            if det["source"] == "yolo" and det["score"] < init_conf:
                 continue
             track = Track(
                 source=det["source"],
