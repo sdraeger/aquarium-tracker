@@ -406,6 +406,21 @@ def cmd_label(args):
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
+def _frame_group_key(stem):
+    if stem.startswith("clip_debug_topdown"):
+        return "burst_clip_debug"
+    if stem.startswith("clip_topdown_720p"):
+        return "burst_clip_top"
+    parts = stem.split("_")
+    # Group timestamped frames (frame_YYYYMMDD_HHMMSS_... or auto_YYYYMMDD_HHMMSS_...) into 3-minute buckets.
+    if len(parts) >= 3 and len(parts[1]) == 8 and len(parts[2]) >= 6 and parts[2][:6].isdigit():
+        hh = int(parts[2][0:2])
+        mm = int(parts[2][2:4])
+        bucket = (hh * 60 + mm) // 3
+        return f"{parts[1]}_b{bucket:03d}"
+    return stem
+
+
 def cmd_train(args):
     import torch
     from ultralytics import YOLO
@@ -422,24 +437,55 @@ def cmd_train(args):
             f"Found only {len(pairs)} labeled frames in {LABELS_DIR}. Label at least 8 (recommended 40-100) first."
         )
 
+    if args.max_burst_frames > 0:
+        grouped = {}
+        for pair in pairs:
+            g = _frame_group_key(pair[0].stem)
+            grouped.setdefault(g, []).append(pair)
+        capped = []
+        for g, items in sorted(grouped.items()):
+            is_short_burst = g.startswith("burst_") or g in ("20261212_b298", "20261212_b299")
+            if is_short_burst and len(items) > args.max_burst_frames:
+                idxs = np.linspace(0, len(items) - 1, args.max_burst_frames).round().astype(int)
+                items = [items[i] for i in sorted(set(idxs.tolist()))]
+            capped.extend(items)
+        pairs = capped
+
     rng = random.Random(args.seed)
     positives = [p for p in pairs if p[1].read_text().strip()]
     negatives = [p for p in pairs if not p[1].read_text().strip()]
-    rng.shuffle(positives)
-    rng.shuffle(negatives)
 
-    def split_group(items):
-        if len(items) <= 1:
-            return items, []
-        n_val = max(1, int(round(len(items) * args.val_ratio)))
-        return items[n_val:], items[:n_val]
+    if args.group_val:
+        groups = {}
+        for pair in pairs:
+            groups.setdefault(_frame_group_key(pair[0].stem), []).append(pair)
+        group_keys = sorted(groups.keys())
+        rng.shuffle(group_keys)
+        target_val = max(1, int(round(len(pairs) * args.val_ratio)))
+        train_pairs, val_pairs = [], []
+        for gk in group_keys:
+            if len(val_pairs) < target_val and len(train_pairs) + len(pairs) - len(val_pairs) > len(groups[gk]):
+                val_pairs.extend(groups[gk])
+            else:
+                train_pairs.extend(groups[gk])
+        if not val_pairs:
+            val_pairs = [train_pairs.pop()]
+    else:
+        rng.shuffle(positives)
+        rng.shuffle(negatives)
 
-    train_pos, val_pos = split_group(positives)
-    train_neg, val_neg = split_group(negatives)
-    train_pairs = train_pos + train_neg
-    val_pairs = val_pos + val_neg
-    if not val_pairs:
-        val_pairs = [train_pairs.pop()]
+        def split_group(items):
+            if len(items) <= 1:
+                return items, []
+            n_val = max(1, int(round(len(items) * args.val_ratio)))
+            return items[n_val:], items[:n_val]
+
+        train_pos, val_pos = split_group(positives)
+        train_neg, val_neg = split_group(negatives)
+        train_pairs = train_pos + train_neg
+        val_pairs = val_pos + val_neg
+        if not val_pairs:
+            val_pairs = [train_pairs.pop()]
 
     split_root = DATASET_DIR / "split"
     if split_root.exists():
@@ -464,7 +510,7 @@ def cmd_train(args):
     img_w, img_h = args.imgsz
     print(
         f"Training {args.base_model} on {device}: {len(train_pairs)} train, {len(val_pairs)} val "
-        f"({len(positives)} positive, {len(negatives)} empty negatives), imgsz={img_w}x{img_h}"
+        f"({len(positives)} positive, {len(negatives)} empty negatives, group_val={args.group_val}), imgsz={img_w}x{img_h}"
     )
 
     model = YOLO(args.base_model)
@@ -478,15 +524,16 @@ def cmd_train(args):
         patience=args.patience,
         cos_lr=True,
         close_mosaic=15,
-        hsv_h=0.015,
-        hsv_s=0.4,
-        hsv_v=0.4,
+        hsv_h=args.hsv_h,
+        hsv_s=args.hsv_s,
+        hsv_v=0.45,
+        bgr=args.bgr,
         degrees=0.0,
         erasing=0.0,
-        scale=0.4,
+        scale=0.5,
         fliplr=0.5,
         flipud=0.2,
-        mosaic=0.6,
+        mosaic=0.7,
         project=str(BASE / "runs"),
         name=args.name,
         exist_ok=True,
@@ -509,8 +556,8 @@ def cmd_train(args):
         simplify=True,
         dynamic=False,
     )
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    out_onnx = MODELS_DIR / "aquarium-yolo11n.onnx"
+    out_onnx = Path(args.out_onnx) if args.out_onnx else (MODELS_DIR / "aquarium-yolo11n.onnx")
+    out_onnx.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(exported, out_onnx)
     meta = {
         "imgsz": [img_h, img_w],
@@ -519,6 +566,7 @@ def cmd_train(args):
         "iou": 0.45,
         "train_images": len(train_pairs),
         "val_images": len(val_pairs),
+        "group_val": bool(args.group_val),
         "val_precision": round(float(metrics.box.mp), 4),
         "val_recall": round(float(metrics.box.mr), 4),
         "val_map50": round(float(metrics.box.map50), 4),
@@ -640,16 +688,30 @@ def cmd_autolabel(args):
     frames_by_name = {}
     proposals = []
     frame_names = []
+    frame_triggers = {}
     last_saved_ts = 0.0
-    frame_idx = 0
+    last_check_ts = 0.0
+    started_ts = time.perf_counter()
+    bg_ema = None
+    bg_checks = 0
+    recent_centers = []
     pid_counter = 0
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     try:
         while len(frame_names) < args.count:
+            now = time.perf_counter()
+            if args.active and args.duration > 0 and (now - started_ts) >= args.duration:
+                break
+            if args.active and (now - last_check_ts) < 0.5:
+                if not cap.grab():
+                    time.sleep(0.3)
+                continue
             ok, raw = cap.read()
             if not ok:
                 time.sleep(0.5)
                 continue
-            frame_idx += 1
+            last_check_ts = now
             if (raw.shape[1], raw.shape[0]) != FRAME_SIZE:
                 frame = cv2.resize(raw, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
             else:
@@ -659,24 +721,87 @@ def cmd_autolabel(args):
             cv_dets = cv_tracker.update(frame, dt=0.05) if cv_tracker is not None else []
             if cv_tracker is not None and cv_tracker.warming_up:
                 continue
-            now = time.perf_counter()
-            if last_saved_ts != 0.0 and (now - last_saved_ts) < args.interval:
-                continue
 
-            ydets = yolo.detect(frame, None)
+            if args.active:
+                blur = cv2.GaussianBlur(frame, (5, 5), 0)
+                if bg_ema is None:
+                    bg_ema = blur.astype(np.float32)
+                    bg_checks = 1
+                    continue
+                bg_checks += 1
+                alpha = 0.12 if bg_checks <= 15 else 0.008
+                cv2.accumulateWeighted(blur, bg_ema, alpha)
+                if bg_checks <= 15:
+                    continue
+                if last_saved_ts != 0.0 and (now - last_saved_ts) < args.min_gap:
+                    continue
+
+                ydets = yolo.detect(frame, None)
+                frame_boxes = [d["box"] for d in ydets]
+                triggers = []
+                # 1. Borderline confidence hits (hard negatives & tricky shrimp)
+                if any(args.min_conf <= d["score"] <= 0.48 for d in ydets):
+                    triggers.append("borderline")
+                # 2. Novel spatial positions or open-water/left-glass detections
+                for d in ydets:
+                    if d["score"] < 0.30:
+                        continue
+                    cx, cy = float(d["cx"]), float(d["cy"])
+                    is_novel = all(np.hypot(cx - rx, cy - ry) >= 45.0 for rx, ry in recent_centers[-12:])
+                    if is_novel or cx < 640.0 or cy < 310.0:
+                        triggers.append("novel_loc")
+                        break
+                # 3. Localized mid-water/glass motion missed by YOLO
+                motion_boxes = []
+                bg_u8 = cv2.convertScaleAbs(bg_ema)
+                diff = tracker_app.max_channel_diff(blur, bg_u8)
+                hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+                h_c, s_c, v_c = cv2.split(hsv)
+                green_m = (h_c >= 25) & (h_c <= 90) & (s_c >= 40) & (v_c >= 30)
+                mm = ((diff > 28) & (~green_m)).astype(np.uint8)
+                mm[:150, :] = 0
+                mm[650:, :] = 0
+                mm[:, :55] = 0
+                mm[:, 1225:] = 0
+                mm = cv2.morphologyEx(mm, cv2.MORPH_OPEN, k_open)
+                mm = cv2.morphologyEx(mm, cv2.MORPH_CLOSE, k_close)
+                nc, _, st, _ = cv2.connectedComponentsWithStats(mm)
+                for ci in range(1, nc):
+                    mx, my, mw, mh, marea = st[ci]
+                    if marea < 140 or marea > 12000:
+                        continue
+                    mb = np.array([mx, my, mx + mw, my + mh], dtype=np.float32)
+                    if any(tracker_app.box_iou(mb, yb) >= 0.10 or tracker_app.box_gap(mb, yb) < 16.0 for yb in frame_boxes):
+                        continue
+                    motion_boxes.append((mb, float(marea)))
+                if motion_boxes:
+                    triggers.append("missed_motion")
+                # 4. Periodic heartbeat for quiet/negative lighting diversity
+                if last_saved_ts == 0.0 or (now - last_saved_ts) >= args.heartbeat:
+                    triggers.append("heartbeat")
+                if not triggers:
+                    continue
+            else:
+                if last_saved_ts != 0.0 and (now - last_saved_ts) < args.interval:
+                    continue
+                ydets = yolo.detect(frame, None)
+                frame_boxes = [d["box"] for d in ydets]
+                motion_boxes = []
+                triggers = ["timer"]
+
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
             fname = f"auto_{stamp}.jpg"
             cv2.imwrite(str(img_dir / fname), frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
             frames_by_name[fname] = frame
             frame_names.append(fname)
+            frame_triggers[fname] = triggers
             last_saved_ts = now
 
             fh, fw = frame.shape[:2]
-            frame_boxes = []
             for d in ydets:
                 x0, y0, x1, y1 = d["box"]
                 cls_id = 0 if d["yolo_label"] == "shrimp" else 1
-                frame_boxes.append(d["box"])
+                recent_centers.append((float(d["cx"]), float(d["cy"])))
                 proposals.append(
                     {
                         "id": f"P{pid_counter:03d}",
@@ -688,6 +813,23 @@ def cmd_autolabel(args):
                         "h": float((y1 - y0) / fh),
                         "score": round(float(d["score"]), 3),
                         "source": "yolo",
+                    }
+                )
+                pid_counter += 1
+
+            for mb, marea in motion_boxes[:3]:
+                x0, y0, x1, y1 = mb
+                proposals.append(
+                    {
+                        "id": f"P{pid_counter:03d}",
+                        "frame": fname,
+                        "cls": 1 if marea >= 900 else 0,
+                        "cx": float((x0 + x1) * 0.5 / fw),
+                        "cy": float((y0 + y1) * 0.5 / fh),
+                        "w": float((x1 - x0) / fw),
+                        "h": float((y1 - y0) / fh),
+                        "score": round(min(0.99, marea / 500.0), 3),
+                        "source": "mot",
                     }
                 )
                 pid_counter += 1
@@ -713,15 +855,22 @@ def cmd_autolabel(args):
                 pid_counter += 1
 
             n_here = sum(1 for p in proposals if p["frame"] == fname)
-            print(f"[{len(frame_names)}/{args.count}] {fname} proposals={n_here}", flush=True)
+            print(
+                f"[{len(frame_names)}/{args.count}] {fname} triggers={','.join(triggers)} proposals={n_here}",
+                flush=True,
+            )
     finally:
         cap.release()
 
+    if not frame_names:
+        raise SystemExit("No frames captured.")
     bg_sample = [frames_by_name[n] for n in frame_names[:: max(1, len(frame_names) // 15)]]
     bg_med = np.median(np.stack(bg_sample, axis=0), axis=0).astype(np.uint8)
     cv2.imwrite(str(staging_dir / "bg_median.jpg"), bg_med, [cv2.IMWRITE_JPEG_QUALITY, 90])
     _render_staging_sheets(staging_dir, frames_by_name, proposals, bg_med)
-    prop_path.write_text(json.dumps({"frames": frame_names, "proposals": proposals}, indent=2) + "\n")
+    prop_path.write_text(
+        json.dumps({"frames": frame_names, "triggers": frame_triggers, "proposals": proposals}, indent=2) + "\n"
+    )
     print(
         f"Staged {len(frame_names)} frames and {len(proposals)} proposals in {staging_dir}",
         flush=True,
@@ -753,6 +902,12 @@ def main():
     p_tr.add_argument("--batch", type=int, default=16)
     p_tr.add_argument("--imgsz", type=int, nargs=2, default=[960, 544], metavar=("W", "H"))
     p_tr.add_argument("--val-ratio", type=float, default=0.15)
+    p_tr.add_argument("--group-val", action="store_true")
+    p_tr.add_argument("--max-burst-frames", type=int, default=0)
+    p_tr.add_argument("--hsv-h", type=float, default=0.015)
+    p_tr.add_argument("--hsv-s", type=float, default=0.4)
+    p_tr.add_argument("--bgr", type=float, default=0.0)
+    p_tr.add_argument("--out-onnx", default="")
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.add_argument("--device", default="")
     p_tr.add_argument("--conf", type=float, default=0.30)
@@ -763,6 +918,10 @@ def main():
     p_al.add_argument("--count", type=int, default=40)
     p_al.add_argument("--interval", type=float, default=3.0)
     p_al.add_argument("--min-conf", type=float, default=0.15)
+    p_al.add_argument("--active", action="store_true")
+    p_al.add_argument("--duration", type=float, default=900.0)
+    p_al.add_argument("--min-gap", type=float, default=6.0)
+    p_al.add_argument("--heartbeat", type=float, default=75.0)
     p_al.add_argument("--model", default="")
     p_al.add_argument("--rtsp-url", default="")
     p_al.add_argument("--no-rotate", action="store_true")
