@@ -17,13 +17,49 @@
       <span id="status">Connecting…</span>
     </div>
     <img src="/stream.mjpg" alt="Camera stream" style="display:block;width:100%;background:#000">
-    <p id="counts" style="min-height:1.5em"></p>
+    <p id="counts" style="min-height:1.5em;margin:10px 0 6px"></p>
+    <section id="analytics" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:10px 12px;background:#1a1a1a;border:1px solid #2c2c2c;border-radius:6px;font-size:13px;color:#ccc">
+      <div style="display:flex;gap:12px;align-items:center">
+        <div style="text-align:center">
+          <svg id="rose-travel" width="68" height="68" viewBox="-36 -36 72 72" style="display:block"></svg>
+          <div style="font-size:11px;color:#888">Travel</div>
+        </div>
+        <div style="text-align:center">
+          <svg id="rose-heading" width="68" height="68" viewBox="-36 -36 72 72" style="display:block"></svg>
+          <div style="font-size:11px;color:#888">Heading</div>
+        </div>
+      </div>
+      <div id="motion-summary" style="line-height:1.55">Waiting for shrimp motion data…</div>
+    </section>
   </main>
   <script>
     const checkbox = document.getElementById('segmentation');
     const recording = document.getElementById('recording');
     const status = document.getElementById('status');
     const counts = document.getElementById('counts');
+    const motionSummary = document.getElementById('motion-summary');
+    const roseTravel = document.getElementById('rose-travel');
+    const roseHeading = document.getElementById('rose-heading');
+    const BINS = ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'];
+
+    function drawRose(svg, rose, color) {
+      const vals = BINS.map(k => (rose && rose[k]) || 0);
+      const maxV = Math.max(1, ...vals);
+      let out = '<circle cx="0" cy="0" r="28" fill="none" stroke="#333" stroke-width="1"/>';
+      out += '<line x1="-28" y1="0" x2="28" y2="0" stroke="#262626"/><line x1="0" y1="-28" x2="0" y2="28" stroke="#262626"/>';
+      for (let i = 0; i < 8; i++) {
+        if (!vals[i]) continue;
+        const r = 4 + (vals[i] / maxV) * 23;
+        const a0 = (i * 45 - 18) * Math.PI / 180;
+        const a1 = (i * 45 + 18) * Math.PI / 180;
+        const x0 = (r * Math.cos(a0)).toFixed(1), y0 = (r * Math.sin(a0)).toFixed(1);
+        const x1 = (r * Math.cos(a1)).toFixed(1), y1 = (r * Math.sin(a1)).toFixed(1);
+        out += `<path d="M0,0 L${x0},${y0} A${r.toFixed(1)},${r.toFixed(1)} 0 0,1 ${x1},${y1} Z" fill="${color}" fill-opacity="0.7"/>`;
+      }
+      out += '<text x="0" y="-29" text-anchor="middle" fill="#777" font-size="7">N</text>';
+      out += '<text x="31" y="2.5" text-anchor="middle" fill="#777" font-size="7">E</text>';
+      svg.innerHTML = out;
+    }
 
     checkbox.addEventListener('change', async () => {
       await fetch('/api/segmentation', {
@@ -43,7 +79,10 @@
 
     async function refresh() {
       try {
-        const data = await (await fetch('/api/status')).json();
+        const [data, an] = await Promise.all([
+          fetch('/api/status').then(r => r.json()),
+          fetch('/api/analytics').then(r => r.json()),
+        ]);
         checkbox.checked = data.enabled;
         recording.checked = Boolean(data.recording);
         let text;
@@ -67,6 +106,18 @@
         counts.textContent = entries.length
           ? entries.map(([name, count]) => `${name}: ${count}`).join(' · ')
           : '';
+        if (an && an.window) {
+          const a = an.active, w = an.window;
+          drawRose(roseTravel, w.travel_rose, '#38bdf8');
+          drawRose(roseHeading, w.heading_rose, '#f59e0b');
+          const domT = w.dominant_travel_cardinal ? `${w.dominant_travel_cardinal} (${w.dominant_travel_deg}°, R=${w.travel_coherence})` : 'none';
+          const domH = w.dominant_heading_cardinal ? `${w.dominant_heading_cardinal} (${w.dominant_heading_deg}°, R=${w.heading_coherence})` : 'none';
+          motionSummary.textContent =
+            `Now: ${a.moving}/${a.total} moving (crawl ${a.modes.crawling}, swim ${a.modes.swimming}, flip ${a.modes.tail_flip}) · ` +
+            `speed ${a.mean_speed_mm_s} mm/s (max ${a.max_speed_mm_s}) | ` +
+            `${Math.round(an.window_s)}s: travel ${domT} · heading ${domH} · ` +
+            `mean ${w.mean_speed_mm_s} mm/s · max ${w.max_speed_mm_s} mm/s · straight ${w.mean_straightness} · turn ${w.mean_abs_yaw_rate_dps}°/s · vz ${w.mean_vz_mm_s} mm/s`;
+        }
       } catch {
         status.textContent = 'Status unavailable';
       }

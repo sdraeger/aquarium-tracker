@@ -46,7 +46,14 @@ Capture frames from your camera, label shrimp and fish in the local browser tool
 ```sh
 python yolo_pipeline.py capture --count 80 --interval 2.5
 python yolo_pipeline.py label --port 8095
-python yolo_pipeline.py train --epochs 80 --imgsz 960 544
+python yolo_pipeline.py train --epochs 120 --imgsz 960 544
+```
+
+To bootstrap additional labeled frames with an existing model and verify candidate crops before adding them to `dataset/`:
+
+```sh
+python yolo_pipeline.py autolabel --count 40 --interval 3.0 --motion-proposals
+python yolo_pipeline.py autolabel --apply decisions.json
 ```
 
 Training writes `models/aquarium-yolo11n.onnx` and `models/aquarium-yolo11n.json`. Restart `app.py` (or copy `models/aquarium-yolo11n.*` to your deployment host) and it switches to `YOLO11n` automatically.
@@ -63,6 +70,7 @@ Training writes `models/aquarium-yolo11n.onnx` and `models/aquarium-yolo11n.json
 | `YOLO_CONF` | `0.30` | Confidence threshold for YOLO detections |
 | `YOLO_IOU` | `0.45` | NMS IoU threshold for YOLO detections |
 | `MOTION_MIN_AREA` | `120` | Minimum moving blob area in pixels (OpenCV fallback) |
+| `ANALYTICS_WINDOW_S` | `60` | Rolling window in seconds for online movement and direction analytics |
 | `POSE_LOG_PATH` | unset | Optional `.csv` or `.jsonl` file path to log trajectories on startup |
 | `CAMERA_FOCAL_PX` | `900` | Approximate pinhole focal length in pixels at 1280x720 |
 | `SHRIMP_LENGTH_MM` | `20` | Nominal shrimp body length in mm for relative depth scaling |
@@ -79,7 +87,8 @@ Training writes `models/aquarium-yolo11n.onnx` and `models/aquarium-yolo11n.json
 - `GET /stream.mjpg` streams annotated MJPEG frames.
 - `GET /snapshot.jpg` returns one annotated JPEG frame (`503` until a frame arrives).
 - `GET /api/status` returns tracking state, recording status, smoothed timing (`inference_ms`, `inference_fps`), and counts by label.
-- `GET /api/detections` returns active tracks as `{id, label, score, box, green, speed, pose}`, where `pose` has `{x_mm, y_mm, z_mm, vx_mm_s, vy_mm_s, vz_mm_s, yaw_deg, pitch_deg, yaw_rate_dps, slip_deg, dir_3d, length_px, width_px, bend}`.
+- `GET /api/detections` returns active tracks as `{id, label, score, box, green, speed, pose, motion}`, where `pose` has `{x_mm, y_mm, z_mm, vx_mm_s, vy_mm_s, vz_mm_s, yaw_deg, pitch_deg, yaw_rate_dps, slip_deg, dir_3d, length_px, width_px, bend}` and `motion` has `{mode, speed_px_s, speed_mm_s, travel_deg, travel_cardinal, heading_cardinal, net_disp_px, path_len_px, straightness}`.
+- `GET /api/analytics` returns online shrimp movement and direction statistics (active modes, rolling speed, 8-bin travel and heading roses, dominant direction, coherence `R`, straightness, turn rate, and `vz_mm_s`).
 - `POST /api/segmentation` toggles tracking with `{"enabled": bool}`.
 - `POST /api/recording` starts or stops trajectory logging with `{"enabled": bool, "path": "optional.csv|jsonl"}` (defaults to `recordings/tracks-YYYYMMDD-HHMMSS.csv`).
 
@@ -92,7 +101,7 @@ Training writes `models/aquarium-yolo11n.onnx` and `models/aquarium-yolo11n.json
 ## Files
 
 - [app.py](app.py): FastAPI server, `YoloOnnxDetector` (`cv2.dnn`), OpenCV fallback tracker, monocular 3D pose estimator, and trajectory logger.
-- [yolo_pipeline.py](yolo_pipeline.py): CLI for RTSP/video frame capture, local browser box labeling, and YOLO11n training + ONNX export.
-- [index.html](index.html): Browser viewer with tracking and pose-logging toggles.
+- [yolo_pipeline.py](yolo_pipeline.py): CLI for RTSP/video frame capture, local browser box labeling, autolabeling bootstrap, and YOLO11n training + ONNX export.
+- [index.html](index.html): Browser viewer with tracking, pose-logging toggles, and live shrimp movement/direction roses.
 - [app_sam3.py](app_sam3.py): SAM 3.1 server using MLX on Apple Silicon (requires `pillow` and `mlx-vlm`; optional env vars `SAM_MODEL`, `SHRIMP_THRESHOLD`, `FISH_THRESHOLD`).
 - [benchmark.py](benchmark.py): Resolution and feature-cache benchmark for `mlx-community/sam3.1-bf16` (reads `CAMERA_RTSP_URL`).

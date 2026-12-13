@@ -17,6 +17,7 @@ DATASET_DIR = BASE / "dataset"
 IMAGES_DIR = DATASET_DIR / "images"
 LABELS_DIR = DATASET_DIR / "labels"
 MODELS_DIR = BASE / "models"
+STAGING_DIR = DATASET_DIR / "staging"
 FRAME_SIZE = (1280, 720)
 CLASSES = ("shrimp", "fish")
 
@@ -474,15 +475,18 @@ def cmd_train(args):
         batch=args.batch,
         device=device,
         seed=args.seed,
-        patience=25,
+        patience=args.patience,
+        cos_lr=True,
+        close_mosaic=15,
         hsv_h=0.015,
         hsv_s=0.4,
         hsv_v=0.4,
-        degrees=10.0,
-        scale=0.35,
+        degrees=0.0,
+        erasing=0.0,
+        scale=0.4,
         fliplr=0.5,
-        flipud=0.15,
-        mosaic=0.5,
+        flipud=0.2,
+        mosaic=0.6,
         project=str(BASE / "runs"),
         name=args.name,
         exist_ok=True,
@@ -515,12 +519,213 @@ def cmd_train(args):
         "iou": 0.45,
         "train_images": len(train_pairs),
         "val_images": len(val_pairs),
+        "val_precision": round(float(metrics.box.mp), 4),
+        "val_recall": round(float(metrics.box.mr), 4),
         "val_map50": round(float(metrics.box.map50), 4),
         "val_map50_95": round(float(metrics.box.map), 4),
     }
     out_meta = out_onnx.with_suffix(".json")
     out_meta.write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"Exported {out_onnx} (mAP50={meta['val_map50']}, mAP50-95={meta['val_map50_95']})")
+    print(
+        f"Exported {out_onnx} (P={meta['val_precision']}, R={meta['val_recall']}, "
+        f"mAP50={meta['val_map50']}, mAP50-95={meta['val_map50_95']})"
+    )
+
+
+def _render_staging_sheets(staging_dir, frames_by_name, proposals, bg_med):
+    tiles = []
+    for p in proposals:
+        img = frames_by_name[p["frame"]]
+        fw, fh = img.shape[1], img.shape[0]
+        x0 = int(round((p["cx"] - p["w"] / 2) * fw))
+        y0 = int(round((p["cy"] - p["h"] / 2) * fh))
+        x1 = int(round((p["cx"] + p["w"] / 2) * fw))
+        y1 = int(round((p["cy"] + p["h"] / 2) * fh))
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        pad = max(48, int(max(x1 - x0, y1 - y0) * 1.1))
+        rx0 = max(0, min(fw - pad * 2, cx - pad))
+        ry0 = max(0, min(fh - pad * 2, cy - pad))
+        rx1, ry1 = min(fw, rx0 + pad * 2), min(fh, ry0 + pad * 2)
+        c_img = img[ry0:ry1, rx0:rx1].copy()
+        color = (0, 0, 255) if p["cls"] == 0 else (255, 160, 0)
+        cv2.rectangle(c_img, (x0 - rx0, y0 - ry0), (x1 - rx0, y1 - ry0), color, 1)
+        c_bg = bg_med[ry0:ry1, rx0:rx1].copy()
+        z1 = cv2.resize(c_img, (150, 150), interpolation=cv2.INTER_NEAREST)
+        z2 = cv2.resize(c_bg, (150, 150), interpolation=cv2.INTER_NEAREST)
+        tag = f"{p['id']} {p['source']} {p['score']:.2f}"
+        cv2.putText(z1, tag, (4, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(z2, "bg", (4, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
+        tiles.append(np.hstack([z1, z2]))
+
+    for old in staging_dir.glob("crops_*.jpg"):
+        old.unlink()
+    per_sheet = 20
+    for si in range(0, len(tiles), per_sheet):
+        chunk = tiles[si : si + per_sheet]
+        cols = 4
+        rows = (len(chunk) + cols - 1) // cols
+        while len(chunk) < rows * cols:
+            chunk.append(np.zeros_like(chunk[0]))
+        grid = np.vstack([np.hstack(chunk[r * cols : (r + 1) * cols]) for r in range(rows)])
+        cv2.imwrite(str(staging_dir / f"crops_{si // per_sheet:02d}.jpg"), grid, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+
+def cmd_autolabel(args):
+    staging_dir = Path(args.staging_dir)
+    img_dir = staging_dir / "images"
+    prop_path = staging_dir / "proposals.json"
+
+    if args.apply:
+        data = json.loads(prop_path.read_text())
+        decisions = json.loads(Path(args.apply).read_text())
+        by_id = {p["id"]: p for p in data["proposals"]}
+        approved_ids = set(decisions.get("approve_proposals", []))
+        reclass = decisions.get("reclassify", {})
+        extra_boxes = decisions.get("extra_boxes", {})
+        approved_empty = set(decisions.get("approve_empty", []))
+
+        by_frame = {}
+        for pid in approved_ids:
+            if pid not in by_id:
+                continue
+            p = dict(by_id[pid])
+            if pid in reclass:
+                p["cls"] = int(reclass[pid])
+            by_frame.setdefault(p["frame"], []).append(
+                (p["cls"], p["cx"], p["cy"], p["w"], p["h"])
+            )
+        for fname, boxes in extra_boxes.items():
+            for box in boxes:
+                by_frame.setdefault(fname, []).append(tuple(box))
+        for fname in approved_empty:
+            by_frame.setdefault(fname, [])
+
+        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+        LABELS_DIR.mkdir(parents=True, exist_ok=True)
+        added_frames = 0
+        added_boxes = 0
+        for fname, boxes in sorted(by_frame.items()):
+            src = img_dir / fname
+            if not src.is_file():
+                continue
+            shutil.copy2(src, IMAGES_DIR / fname)
+            lines = [f"{int(c)} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}" for c, cx, cy, w, h in boxes]
+            (LABELS_DIR / f"{Path(fname).stem}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
+            added_frames += 1
+            added_boxes += len(lines)
+        print(f"Applied {added_frames} verified frames ({added_boxes} boxes) into {DATASET_DIR}")
+        return
+
+    import app as tracker_app
+
+    model_path = Path(args.model) if args.model else (MODELS_DIR / "aquarium-yolo11n.onnx")
+    if not model_path.is_file():
+        raise SystemExit(f"Model not found: {model_path}")
+    yolo = tracker_app.YoloOnnxDetector(model_path, conf=args.min_conf, iou=0.45)
+    cv_tracker = tracker_app.AquariumTracker(yolo_detector=None) if args.motion_proposals else None
+
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    url = (args.rtsp_url or os.getenv("CAMERA_RTSP_URL", "")).strip()
+    if not url:
+        raise SystemExit("Pass --rtsp-url or set CAMERA_RTSP_URL")
+    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        raise SystemExit(f"Could not open RTSP stream: {url}")
+
+    rotate_180 = not args.no_rotate
+    frames_by_name = {}
+    proposals = []
+    frame_names = []
+    last_saved_ts = 0.0
+    frame_idx = 0
+    pid_counter = 0
+    try:
+        while len(frame_names) < args.count:
+            ok, raw = cap.read()
+            if not ok:
+                time.sleep(0.5)
+                continue
+            frame_idx += 1
+            if (raw.shape[1], raw.shape[0]) != FRAME_SIZE:
+                frame = cv2.resize(raw, FRAME_SIZE, interpolation=cv2.INTER_LINEAR)
+            else:
+                frame = raw
+            if rotate_180:
+                frame = cv2.rotate(frame, cv2.ROTATE_180)
+            cv_dets = cv_tracker.update(frame, dt=0.05) if cv_tracker is not None else []
+            if cv_tracker is not None and cv_tracker.warming_up:
+                continue
+            now = time.perf_counter()
+            if last_saved_ts != 0.0 and (now - last_saved_ts) < args.interval:
+                continue
+
+            ydets = yolo.detect(frame, None)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+            fname = f"auto_{stamp}.jpg"
+            cv2.imwrite(str(img_dir / fname), frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            frames_by_name[fname] = frame
+            frame_names.append(fname)
+            last_saved_ts = now
+
+            fh, fw = frame.shape[:2]
+            frame_boxes = []
+            for d in ydets:
+                x0, y0, x1, y1 = d["box"]
+                cls_id = 0 if d["yolo_label"] == "shrimp" else 1
+                frame_boxes.append(d["box"])
+                proposals.append(
+                    {
+                        "id": f"P{pid_counter:03d}",
+                        "frame": fname,
+                        "cls": cls_id,
+                        "cx": float((x0 + x1) * 0.5 / fw),
+                        "cy": float((y0 + y1) * 0.5 / fh),
+                        "w": float((x1 - x0) / fw),
+                        "h": float((y1 - y0) / fh),
+                        "score": round(float(d["score"]), 3),
+                        "source": "yolo",
+                    }
+                )
+                pid_counter += 1
+
+            for cd in cv_dets:
+                if any(tracker_app.box_iou(cd["box"], yb) >= 0.15 for yb in frame_boxes):
+                    continue
+                x0, y0, x1, y1 = cd["box"]
+                cls_id = 0 if cd["label"] == "shrimp" else 1
+                proposals.append(
+                    {
+                        "id": f"P{pid_counter:03d}",
+                        "frame": fname,
+                        "cls": cls_id,
+                        "cx": float((x0 + x1) * 0.5 / fw),
+                        "cy": float((y0 + y1) * 0.5 / fh),
+                        "w": float((x1 - x0) / fw),
+                        "h": float((y1 - y0) / fh),
+                        "score": round(float(cd["score"]), 3),
+                        "source": "cv",
+                    }
+                )
+                pid_counter += 1
+
+            n_here = sum(1 for p in proposals if p["frame"] == fname)
+            print(f"[{len(frame_names)}/{args.count}] {fname} proposals={n_here}", flush=True)
+    finally:
+        cap.release()
+
+    bg_sample = [frames_by_name[n] for n in frame_names[:: max(1, len(frame_names) // 15)]]
+    bg_med = np.median(np.stack(bg_sample, axis=0), axis=0).astype(np.uint8)
+    cv2.imwrite(str(staging_dir / "bg_median.jpg"), bg_med, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    _render_staging_sheets(staging_dir, frames_by_name, proposals, bg_med)
+    prop_path.write_text(json.dumps({"frames": frame_names, "proposals": proposals}, indent=2) + "\n")
+    print(
+        f"Staged {len(frame_names)} frames and {len(proposals)} proposals in {staging_dir}",
+        flush=True,
+    )
 
 
 def main():
@@ -543,7 +748,8 @@ def main():
 
     p_tr = sub.add_parser("train", help="Fine-tune YOLO11n and export ONNX for app.py")
     p_tr.add_argument("--base-model", default="yolo11n.pt")
-    p_tr.add_argument("--epochs", type=int, default=80)
+    p_tr.add_argument("--epochs", type=int, default=120)
+    p_tr.add_argument("--patience", type=int, default=35)
     p_tr.add_argument("--batch", type=int, default=16)
     p_tr.add_argument("--imgsz", type=int, nargs=2, default=[960, 544], metavar=("W", "H"))
     p_tr.add_argument("--val-ratio", type=float, default=0.15)
@@ -552,6 +758,18 @@ def main():
     p_tr.add_argument("--conf", type=float, default=0.30)
     p_tr.add_argument("--name", default="aquarium-yolo11n")
     p_tr.set_defaults(func=cmd_train)
+
+    p_al = sub.add_parser("autolabel", help="Bootstrap candidate labels from YOLO + OpenCV for verification")
+    p_al.add_argument("--count", type=int, default=40)
+    p_al.add_argument("--interval", type=float, default=3.0)
+    p_al.add_argument("--min-conf", type=float, default=0.15)
+    p_al.add_argument("--model", default="")
+    p_al.add_argument("--rtsp-url", default="")
+    p_al.add_argument("--no-rotate", action="store_true")
+    p_al.add_argument("--motion-proposals", action="store_true")
+    p_al.add_argument("--staging-dir", default=str(STAGING_DIR))
+    p_al.add_argument("--apply", default="")
+    p_al.set_defaults(func=cmd_autolabel)
 
     args = parser.parse_args()
     args.func(args)

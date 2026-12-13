@@ -77,6 +77,8 @@ BLUE_LABEL_FRAC = 0.15
 YELLOW_LABEL_FRAC = 0.20
 FISH_MIN_AREA = float(os.getenv("FISH_MIN_AREA", "850"))
 TRAIL_LENGTH = 30
+ANALYTICS_WINDOW_S = float(os.getenv("ANALYTICS_WINDOW_S", "60"))
+CARDINAL_BINS = ("E", "SE", "S", "SW", "W", "NW", "N", "NE")
 
 POSE_CSV_FIELDS = (
     "ts",
@@ -284,6 +286,11 @@ class Track:
     vy_mm_s: float = 0.0
     vz_mm_s: float = 0.0
     has_3d: bool = False
+    flip_votes: int = 0
+    pitch_votes: int = 0
+    mode: str = "stationary"
+    travel_deg: float = 0.0
+    speed_px_s: float = 0.0
 
     @property
     def label(self) -> str:
@@ -375,6 +382,11 @@ def silhouette_pca(mask_bool, fallback_w, fallback_h):
     return length_px, width_px, float(u_major[0]), float(u_major[1]), skew, bend
 
 
+def angle_to_cardinal(deg):
+    idx = int(round((deg % 360.0) / 45.0)) % 8
+    return CARDINAL_BINS[idx]
+
+
 def update_track_pose(track, det, dt, frame_w, frame_h):
     length_px, width_px, ux, uy, skew, bend = det["shape"]
     if track.length_ema <= 0.0:
@@ -382,46 +394,69 @@ def update_track_pose(track, det, dt, frame_w, frame_h):
         track.width_ema = width_px
         track.bend_ema = bend
     else:
-        track.length_ema = 0.6 * track.length_ema + 0.4 * length_px
-        track.width_ema = 0.6 * track.width_ema + 0.4 * width_px
-        track.bend_ema = 0.65 * track.bend_ema + 0.35 * bend
+        track.length_ema = 0.75 * track.length_ema + 0.25 * length_px
+        track.width_ema = 0.75 * track.width_ema + 0.25 * width_px
+        track.bend_ema = 0.75 * track.bend_ema + 0.25 * bend
 
-    # Resolve PCA 180-degree axis ambiguity using velocity (preserving heading on fast backward tail-flips),
-    # then temporal continuity, then mass skewness toward the bulkier cephalothorax.
+    # Resolve PCA 180-degree ambiguity with temporal continuity and sustained-motion hysteresis
+    # so 1-2 px box jitter cannot flip the heading arrow backward and forward.
     speed_px = math.hypot(track.vx, track.vy)
-    if speed_px >= 1.5:
-        v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
-        v_align = abs(ux * v_hx + uy * v_hy)
-        if track.has_heading and (track.ux * v_hx + track.uy * v_hy) < -0.7 and speed_px >= 8.0:
-            if ux * track.ux + uy * track.uy < 0.0:
-                ux, uy = -ux, -uy
-        elif v_align >= 0.45:
+    track.speed_px_s = speed_px / max(dt, 1e-3)
+    flipped_polarity = False
+    if not track.has_heading:
+        if speed_px >= 2.2:
+            v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
             if ux * v_hx + uy * v_hy < 0.0:
                 ux, uy = -ux, -uy
-        elif track.has_heading and (ux * track.ux + uy * track.uy < 0.0):
+        elif skew > 0.0:
             ux, uy = -ux, -uy
-    elif track.has_heading:
+    else:
         if ux * track.ux + uy * track.uy < 0.0:
             ux, uy = -ux, -uy
-    elif skew > 0.0:
-        ux, uy = -ux, -uy
+        if 2.2 <= speed_px < 9.0:
+            v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
+            v_dot = track.ux * v_hx + track.uy * v_hy
+            if v_dot < -0.55:
+                track.flip_votes += 1
+                if track.flip_votes >= 4:
+                    track.ux, track.uy = -track.ux, -track.uy
+                    ux, uy = -ux, -uy
+                    track.flip_votes = 0
+                    flipped_polarity = True
+            else:
+                track.flip_votes = max(0, track.flip_votes - 1)
+        else:
+            track.flip_votes = max(0, track.flip_votes - 1)
 
     prev_yaw = track.yaw_rad
     if not track.has_heading:
         track.ux, track.uy = ux, uy
         track.has_heading = True
     else:
-        sx = 0.55 * track.ux + 0.45 * ux
-        sy = 0.55 * track.uy + 0.45 * uy
+        # Damp PCA yaw updates when a shrimp is foreshortened/curled so minor axis noise cannot spin yaw.
+        aspect = length_px / max(width_px, 1.0)
+        aniso = min(1.0, max(0.0, (aspect - 1.2) / 0.8))
+        alpha = 0.06 + 0.24 * aniso
+        tx, ty = ux, uy
+        if speed_px >= 3.0:
+            v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
+            if track.ux * v_hx + track.uy * v_hy >= 0.6:
+                tx = 0.65 * tx + 0.35 * v_hx
+                ty = 0.65 * ty + 0.35 * v_hy
+                tn = math.hypot(tx, ty)
+                if tn > 1e-4:
+                    tx, ty = tx / tn, ty / tn
+        sx = (1.0 - alpha) * track.ux + alpha * tx
+        sy = (1.0 - alpha) * track.uy + alpha * ty
         norm = math.hypot(sx, sy)
         if norm > 1e-4:
             track.ux, track.uy = sx / norm, sy / norm
         else:
-            track.ux, track.uy = ux, uy
+            track.ux, track.uy = tx, ty
     track.yaw_rad = math.atan2(track.uy, track.ux)
-    if track.hits > 1 and dt > 1e-3:
+    if track.hits > 1 and dt > 1e-3 and not flipped_polarity:
         dyaw_dps = math.degrees(wrap_angle(track.yaw_rad - prev_yaw)) / dt
-        track.yaw_rate_dps = 0.65 * track.yaw_rate_dps + 0.35 * dyaw_dps
+        track.yaw_rate_dps = 0.70 * track.yaw_rate_dps + 0.30 * dyaw_dps
 
     # Foreshortening of a prolate body (aspect ratio r_ref) yields out-of-plane |pitch|.
     ratio = track.length_ema / max(track.width_ema, 1.0)
@@ -447,27 +482,170 @@ def update_track_pose(track, det, dt, frame_w, frame_h):
         track.has_3d = True
     else:
         px, py, pz = track.x_mm, track.y_mm, track.z_mm
-        track.x_mm = 0.6 * px + 0.4 * x_mm
-        track.y_mm = 0.6 * py + 0.4 * y_mm
-        track.z_mm = 0.75 * pz + 0.25 * z_mm
+        track.x_mm = 0.65 * px + 0.35 * x_mm
+        track.y_mm = 0.65 * py + 0.35 * y_mm
+        track.z_mm = 0.85 * pz + 0.15 * z_mm
         if dt > 1e-3:
-            track.vx_mm_s = 0.65 * track.vx_mm_s + 0.35 * ((track.x_mm - px) / dt)
-            track.vy_mm_s = 0.65 * track.vy_mm_s + 0.35 * ((track.y_mm - py) / dt)
-            track.vz_mm_s = 0.75 * track.vz_mm_s + 0.25 * ((track.z_mm - pz) / dt)
+            track.vx_mm_s = 0.70 * track.vx_mm_s + 0.30 * ((track.x_mm - px) / dt)
+            track.vy_mm_s = 0.70 * track.vy_mm_s + 0.30 * ((track.y_mm - py) / dt)
+            track.vz_mm_s = 0.85 * track.vz_mm_s + 0.15 * ((track.z_mm - pz) / dt)
 
-    # Pitch sign (+ toward camera, - away from camera) follows depth velocity vz_mm_s.
-    if track.vz_mm_s < -12.0:
+    # Pitch sign (+ toward camera, - away from camera) requires sustained depth motion while moving.
+    if speed_px >= 1.2 and track.vz_mm_s <= -35.0:
+        track.pitch_votes = min(4, track.pitch_votes + 1)
+    elif speed_px >= 1.2 and track.vz_mm_s >= 35.0:
+        track.pitch_votes = max(-4, track.pitch_votes - 1)
+    elif track.pitch_votes > 0:
+        track.pitch_votes -= 1
+    elif track.pitch_votes < 0:
+        track.pitch_votes += 1
+    if track.pitch_votes >= 4:
         track.pitch_sign = 1.0
-    elif track.vz_mm_s > 12.0:
+    elif track.pitch_votes <= -4:
         track.pitch_sign = -1.0
     target_pitch = track.pitch_sign * abs_pitch
-    track.pitch_rad = 0.65 * track.pitch_rad + 0.35 * target_pitch
+    track.pitch_rad = 0.80 * track.pitch_rad + 0.20 * target_pitch
 
-    if speed_px >= 1.5:
+    if speed_px >= 1.2:
         vel_ang = math.atan2(track.vy, track.vx)
+        track.travel_deg = math.degrees(vel_ang)
         track.slip_deg = math.degrees(wrap_angle(vel_ang - track.yaw_rad))
     else:
+        track.travel_deg = math.degrees(track.yaw_rad)
         track.slip_deg *= 0.6
+
+    if speed_px >= 8.0 and abs(track.slip_deg) >= 110.0:
+        track.mode = "tail_flip"
+    elif speed_px >= 4.0:
+        track.mode = "swimming"
+    elif speed_px >= 1.0:
+        track.mode = "crawling"
+    else:
+        track.mode = "stationary"
+
+
+def track_motion_dict(track):
+    speed_mm_s = math.hypot(track.vx_mm_s, track.vy_mm_s, track.vz_mm_s)
+    net_disp = math.hypot(track.cx - track.anchor_x, track.cy - track.anchor_y)
+    straightness = net_disp / max(track.path_len, 1.0) if track.path_len >= 4.0 else 0.0
+    yaw_deg = math.degrees(track.yaw_rad)
+    return {
+        "mode": track.mode,
+        "speed_px_s": round(track.speed_px_s, 1),
+        "speed_mm_s": round(speed_mm_s, 1),
+        "travel_deg": round(track.travel_deg, 1),
+        "travel_cardinal": angle_to_cardinal(track.travel_deg),
+        "heading_cardinal": angle_to_cardinal(yaw_deg),
+        "net_disp_px": round(net_disp, 1),
+        "path_len_px": round(track.path_len, 1),
+        "straightness": round(min(1.0, straightness), 3),
+    }
+
+
+class MovementAnalyzer:
+    def __init__(self, window_s=ANALYTICS_WINDOW_S):
+        self.window_s = window_s
+        self.samples = deque()
+
+    def reset(self):
+        self.samples.clear()
+
+    def update(self, ts, detections):
+        cutoff = ts - self.window_s
+        while self.samples and self.samples[0][0] < cutoff:
+            self.samples.popleft()
+        for det in detections:
+            if det["label"] != "shrimp":
+                continue
+            p = det["pose"]
+            m = det["motion"]
+            self.samples.append(
+                (
+                    ts,
+                    m["mode"],
+                    m["speed_px_s"],
+                    m["speed_mm_s"],
+                    p["vz_mm_s"],
+                    p["yaw_deg"],
+                    m["travel_deg"],
+                    m["straightness"],
+                    abs(p["yaw_rate_dps"]),
+                )
+            )
+
+    def _rose_stats(self, angles_deg):
+        rose = {k: 0 for k in CARDINAL_BINS}
+        if not angles_deg:
+            return rose, None, 0.0
+        sx = sy = 0.0
+        for deg in angles_deg:
+            rose[angle_to_cardinal(deg)] += 1
+            rad = math.radians(deg)
+            sx += math.cos(rad)
+            sy += math.sin(rad)
+        n = float(len(angles_deg))
+        coherence = math.hypot(sx, sy) / n
+        dom = math.degrees(math.atan2(sy, sx)) if coherence > 1e-3 else None
+        return rose, (round(dom, 1) if dom is not None else None), round(coherence, 3)
+
+    def summary(self, active_detections):
+        active_shrimp = [d for d in active_detections if d["label"] == "shrimp"]
+        active_modes = {"stationary": 0, "crawling": 0, "swimming": 0, "tail_flip": 0}
+        active_speeds = []
+        for d in active_shrimp:
+            mode = d["motion"]["mode"]
+            active_modes[mode] = active_modes.get(mode, 0) + 1
+            active_speeds.append(d["motion"]["speed_mm_s"])
+        active_moving = len(active_shrimp) - active_modes["stationary"]
+
+        win_modes = {"stationary": 0, "crawling": 0, "swimming": 0, "tail_flip": 0}
+        spd_px, spd_mm, vzs, head_angs, trav_angs, straights, yaw_rates = [], [], [], [], [], [], []
+        for _, mode, spx, smm, vz, yaw_d, trav_d, straight, abs_yr in self.samples:
+            win_modes[mode] = win_modes.get(mode, 0) + 1
+            spd_px.append(spx)
+            spd_mm.append(smm)
+            vzs.append(vz)
+            head_angs.append(yaw_d)
+            yaw_rates.append(abs_yr)
+            if mode != "stationary":
+                trav_angs.append(trav_d)
+                if straight > 0.0:
+                    straights.append(straight)
+
+        h_rose, dom_h, h_coh = self._rose_stats(head_angs)
+        t_rose, dom_t, t_coh = self._rose_stats(trav_angs)
+        return {
+            "window_s": self.window_s,
+            "active": {
+                "total": len(active_shrimp),
+                "moving": active_moving,
+                "stationary": active_modes["stationary"],
+                "modes": active_modes,
+                "mean_speed_mm_s": round(sum(active_speeds) / len(active_speeds), 1) if active_speeds else 0.0,
+                "max_speed_mm_s": round(max(active_speeds), 1) if active_speeds else 0.0,
+            },
+            "window": {
+                "samples": len(self.samples),
+                "moving_samples": len(trav_angs),
+                "modes": win_modes,
+                "mean_speed_px_s": round(sum(spd_px) / len(spd_px), 1) if spd_px else 0.0,
+                "max_speed_px_s": round(max(spd_px), 1) if spd_px else 0.0,
+                "mean_speed_mm_s": round(sum(spd_mm) / len(spd_mm), 1) if spd_mm else 0.0,
+                "max_speed_mm_s": round(max(spd_mm), 1) if spd_mm else 0.0,
+                "mean_vz_mm_s": round(sum(vzs) / len(vzs), 1) if vzs else 0.0,
+                "heading_rose": h_rose,
+                "dominant_heading_deg": dom_h,
+                "dominant_heading_cardinal": angle_to_cardinal(dom_h) if dom_h is not None else None,
+                "heading_coherence": h_coh,
+                "travel_rose": t_rose,
+                "dominant_travel_deg": dom_t,
+                "dominant_travel_cardinal": angle_to_cardinal(dom_t) if dom_t is not None else None,
+                "travel_coherence": t_coh,
+                "mean_straightness": round(sum(straights) / len(straights), 3) if straights else 0.0,
+                "mean_abs_yaw_rate_dps": round(sum(yaw_rates) / len(yaw_rates), 1) if yaw_rates else 0.0,
+                "tail_flips": win_modes["tail_flip"],
+            },
+        }
 
 
 def track_pose_dict(track):
@@ -577,12 +755,12 @@ def extract_box_silhouette(frame, bg_u8, x0, y0, x1, y1):
 
 
 class YoloOnnxDetector:
-    def __init__(self, model_path, conf=YOLO_CONF, iou=YOLO_IOU):
+    def __init__(self, model_path, conf=None, iou=None):
         self.model_path = Path(model_path)
         self.names = ["shrimp", "fish"]
         self.img_h, self.img_w = 544, 960
-        self.conf = conf
-        self.iou = iou
+        self.conf = YOLO_CONF if conf is None else float(conf)
+        self.iou = YOLO_IOU if iou is None else float(iou)
         meta_path = self.model_path.with_suffix(".json")
         if meta_path.is_file():
             meta = json.loads(meta_path.read_text())
@@ -590,9 +768,9 @@ class YoloOnnxDetector:
                 self.img_h, self.img_w = int(meta["imgsz"][0]), int(meta["imgsz"][1])
             if "names" in meta:
                 self.names = list(meta["names"])
-            if "YOLO_CONF" not in os.environ and "conf" in meta:
+            if conf is None and "YOLO_CONF" not in os.environ and "conf" in meta:
                 self.conf = float(meta["conf"])
-            if "YOLO_IOU" not in os.environ and "iou" in meta:
+            if iou is None and "YOLO_IOU" not in os.environ and "iou" in meta:
                 self.iou = float(meta["iou"])
         self.net = cv2.dnn.readNetFromONNX(str(self.model_path))
 
@@ -1204,6 +1382,7 @@ class AquariumTracker:
                 "speed": round(float(np.hypot(track.vx, track.vy)), 2),
                 "trail": list(track.trail),
                 "pose": track_pose_dict(track),
+                "motion": track_motion_dict(track),
             }
             for track in self.tracks
             if track.confirmed and track.misses <= 4
@@ -1266,9 +1445,11 @@ def tracker_worker():
         with state_lock:
             state["error"] = f"YOLO load failed: {exc}"
     tracker = AquariumTracker(yolo_detector=yolo_detector)
+    analyzer = MovementAnalyzer()
     with state_lock:
         state["detector"] = tracker.detector_name
         state["warmup"] = tracker.warming_up
+        state["analytics"] = analyzer.summary([])
     last_seq = -1
     last_ts = None
     ms_ema = None
@@ -1286,6 +1467,7 @@ def tracker_worker():
             frame = state["frame"] if enabled else None
         if reset:
             tracker.reset()
+            analyzer.reset()
             last_ts = None
         if seq == last_seq:
             continue
@@ -1299,6 +1481,8 @@ def tracker_worker():
         last_ts = started
         try:
             detections = tracker.update(frame, dt=dt)
+            analyzer.update(wall_ts, detections)
+            analytics = analyzer.summary(detections)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             ms_ema = elapsed_ms if ms_ema is None else (0.85 * ms_ema + 0.15 * elapsed_ms)
             with log_lock:
@@ -1306,6 +1490,7 @@ def tracker_worker():
             with state_lock:
                 if state["enabled"]:
                     state["detections"] = detections
+                    state["analytics"] = analytics
                     state["warmup"] = tracker.warming_up
                     state["inference_ms"] = round(ms_ema, 1)
                     state["fps"] = round(1000.0 / ms_ema, 1) if ms_ema > 0 else 0.0
@@ -1326,6 +1511,15 @@ def draw_pose_overlay(frame, detection):
     dx, dy, _ = pose["dir_3d"]
     axis_len = max(14.0, min(42.0, pose["length_px"] * 0.65))
     pitch = pose["pitch_deg"]
+    # Keep a minimum 2D arrow projection so steep pitch changes color without collapsing the arrow.
+    proj_norm = math.hypot(dx, dy)
+    if proj_norm > 1e-4:
+        ux, uy = dx / proj_norm, dy / proj_norm
+        draw_len = axis_len * max(0.55, proj_norm)
+    else:
+        yaw_r = math.radians(pose["yaw_deg"])
+        ux, uy = math.cos(yaw_r), math.sin(yaw_r)
+        draw_len = axis_len * 0.55
     # Color heading arrow by out-of-plane pitch: green = toward camera, magenta = away, yellow = level.
     if pitch > 15.0:
         arrow_color = (80, 230, 80)
@@ -1333,8 +1527,8 @@ def draw_pose_overlay(frame, detection):
         arrow_color = (220, 90, 240)
     else:
         arrow_color = (0, 230, 255)
-    ex = int(round(cx + dx * axis_len))
-    ey = int(round(cy + dy * axis_len))
+    ex = int(round(cx + ux * draw_len))
+    ey = int(round(cy + uy * draw_len))
     cv2.arrowedLine(
         frame,
         (int(round(cx)), int(round(cy))),
@@ -1512,9 +1706,16 @@ def detections():
                 "green": round(detection["green"], 3),
                 "speed": detection["speed"],
                 "pose": detection["pose"],
+                "motion": detection.get("motion"),
             }
             for detection in state["detections"]
         ]
+
+
+@app.get("/api/analytics")
+def analytics():
+    with state_lock:
+        return state.get("analytics") or MovementAnalyzer().summary([])
 
 
 @app.get("/", response_class=HTMLResponse)
