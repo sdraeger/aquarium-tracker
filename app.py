@@ -36,7 +36,7 @@ DB_FLUSH_INTERVAL_S = float(os.getenv("DB_FLUSH_INTERVAL_S", "1.0"))
 YOLO_MODEL = os.getenv("YOLO_MODEL", "").strip()
 YOLO_CONF = float(os.getenv("YOLO_CONF", "0.30"))
 YOLO_INIT_CONF = float(os.getenv("YOLO_INIT_CONF", "0.48"))
-YOLO_KEEP_CONF = float(os.getenv("YOLO_KEEP_CONF", "0.22"))
+YOLO_KEEP_CONF = float(os.getenv("YOLO_KEEP_CONF", "0.16"))
 YOLO_IOU = float(os.getenv("YOLO_IOU", "0.45"))
 DEFAULT_YOLO_MODEL = BASE / "models" / "aquarium-yolo11n.onnx"
 CAMERA_FOCAL_PX = float(os.getenv("CAMERA_FOCAL_PX", "900"))
@@ -71,7 +71,8 @@ GREEN_MAX_FRAC = 0.45
 
 YOLO_MIN_HITS = int(os.getenv("YOLO_MIN_HITS", "5"))
 YOLO_INIT_HIGH_HITS = int(os.getenv("YOLO_INIT_HIGH_HITS", "3"))
-YOLO_MAX_MISSES = int(os.getenv("YOLO_MAX_MISSES", "18"))
+YOLO_MAX_MISSES = int(os.getenv("YOLO_MAX_MISSES", "30"))
+YOLO_DISPLAY_MAX_MISSES = int(os.getenv("YOLO_DISPLAY_MAX_MISSES", "12"))
 YOLO_UNCONFIRMED_MAX_MISSES = 2
 CHROMA_MIN_HITS = 3
 CHROMA_MIN_HITS_NOISY = 5
@@ -890,11 +891,30 @@ def update_track_pose(track, det, dt, frame_w, frame_h):
         track.width_ema = 0.75 * track.width_ema + 0.25 * width_px
         track.bend_ema = 0.75 * track.bend_ema + 0.25 * bend
 
-    # Resolve PCA 180-degree ambiguity with temporal continuity and sustained-motion hysteresis
-    # so 1-2 px box jitter cannot flip the heading arrow backward and forward.
+    # Resolve PCA 180-degree ambiguity with temporal continuity and sliding-window trail hysteresis
+    # so slow crawling corrects reversed headings while box jitter and brief backward tail-flips do not.
     speed_px = math.hypot(track.vx, track.vy)
     track.speed_px_s = speed_px / max(dt, 1e-3)
     flipped_polarity = False
+    trail_hx, trail_hy, trail_net, trail_straight, trail_max_step = 0.0, 0.0, 0.0, 0.0, 0.0
+    if len(track.trail) >= 5:
+        win = max(6, min(len(track.trail), int(round(0.6 / max(dt, 1e-3)))))
+        pts = list(track.trail)[-win:]
+        pts.append((track.cx, track.cy))
+        dx_w = pts[-1][0] - pts[0][0]
+        dy_w = pts[-1][1] - pts[0][1]
+        trail_net = math.hypot(dx_w, dy_w)
+        if trail_net >= 10.0:
+            path_w = 0.0
+            for i in range(1, len(pts)):
+                step = math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+                path_w += step
+                if step > trail_max_step:
+                    trail_max_step = step
+            trail_straight = trail_net / max(path_w, 1.0)
+            trail_hx = dx_w / trail_net
+            trail_hy = dy_w / trail_net
+
     if not track.has_heading:
         if speed_px >= 2.2:
             v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
@@ -905,12 +925,25 @@ def update_track_pose(track, det, dt, frame_w, frame_h):
     else:
         if ux * track.ux + uy * track.uy < 0.0:
             ux, uy = -ux, -uy
-        if 2.2 <= speed_px < 9.0:
-            v_hx, v_hy = track.vx / speed_px, track.vy / speed_px
-            v_dot = track.ux * v_hx + track.uy * v_hy
+        recent_disp = (
+            (pts[-1][0] - pts[-3][0]) * trail_hx + (pts[-1][1] - pts[-3][1]) * trail_hy
+            if trail_net >= 10.0 and len(pts) >= 3
+            else 0.0
+        )
+        moving_with_trail = (
+            trail_net >= 10.0
+            and trail_straight >= 0.65
+            and speed_px >= 0.35
+            and recent_disp >= 0.5
+            and (track.vx * trail_hx + track.vy * trail_hy) > 0.0
+        )
+        if moving_with_trail:
+            v_dot = track.ux * trail_hx + track.uy * trail_hy
             if v_dot < -0.55:
                 track.flip_votes += 1
-                if track.flip_votes >= 4:
+                is_burst = speed_px >= 9.0 or trail_max_step >= 9.0
+                needed = max(9, int(round(0.32 / max(dt, 1e-3)))) if is_burst else 3
+                if track.flip_votes >= needed:
                     track.ux, track.uy = -track.ux, -track.uy
                     ux, uy = -ux, -uy
                     track.flip_votes = 0
@@ -1896,7 +1929,8 @@ class AquariumTracker:
                 "motion": track_motion_dict(track),
             }
             for track in self.tracks
-            if track.confirmed and track.misses <= 4
+            if track.confirmed
+            and track.misses <= (YOLO_DISPLAY_MAX_MISSES if track.source == "yolo" else 4)
         ]
 
 
